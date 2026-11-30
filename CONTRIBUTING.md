@@ -1,6 +1,6 @@
 # Contributing to Spot64
 
-These rules apply to every repository of the `spot64-chess` organisation. A repository can add its own rules in its own `CONTRIBUTING.md`; [spot64's](https://github.com/spot64-chess/spot64/blob/main/CONTRIBUTING.md) covers the app's engineering guardrails, CI and releases. [Governance](https://github.com/spot64-chess/spot64/blob/main/GOVERNANCE.md) describes how the maintainers make decisions and look after the project.
+These rules apply to every repository of the `spot64-chess` organisation. A repository can add its own rules in its own `CONTRIBUTING.md`; [spot64's](https://github.com/spot64-chess/spot64/blob/main/CONTRIBUTING.md) covers the app's engineering guardrails, CI and releases. [Governance](GOVERNANCE.md) describes how the maintainers make decisions and look after the project.
 
 ## Developer Certificate of Origin (DCO)
 
@@ -103,7 +103,7 @@ Other agents and people run `spot64-coord status` and `spot64-coord gc --apply` 
 
 ## Changing the rules
 
-Tom (`Mathews-Tom`) looks after the organisation's rules ([Governance](https://github.com/spot64-chess/spot64/blob/main/GOVERNANCE.md#areas-of-responsibility)) and is the only person who changes them. In this repository they are:
+Tom (`Mathews-Tom`) looks after the organisation's rules ([Governance](GOVERNANCE.md#areas-of-responsibility)) and is the only person who changes them. In this repository they are:
 
 - this file, `CONTRIBUTING.md`
 - the [review procedure](review-procedure.md)
