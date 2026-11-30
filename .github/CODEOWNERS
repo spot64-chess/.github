@@ -1,0 +1,16 @@
+# A pull request that changes a path below needs an approval from a listed
+# owner other than its author (CONTRIBUTING.md rule 7). The last matching line
+# decides a path's owners.
+
+# The organisation's public page and default security policy: both maintainers.
+/profile/                           @spot64-chess/maintainers
+/SECURITY.md                        @spot64-chess/maintainers
+
+# The rules: only Tom, who looks after them, approves (CONTRIBUTING.md, "Changing the rules").
+/CONTRIBUTING.md                    @Mathews-Tom
+/review-procedure.md                @Mathews-Tom
+/scripts/                           @Mathews-Tom
+/tests/                             @Mathews-Tom
+/pyproject.toml                     @Mathews-Tom
+/uv.lock                            @Mathews-Tom
+/.github/                           @Mathews-Tom
