@@ -14,3 +14,6 @@
 /pyproject.toml                     @Mathews-Tom
 /uv.lock                            @Mathews-Tom
 /.github/                           @Mathews-Tom
+
+# Governance: every maintainer approves (GOVERNANCE.md, "Changing this document").
+/GOVERNANCE.md                      @Mathews-Tom @sydches
