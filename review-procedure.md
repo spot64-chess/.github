@@ -4,6 +4,8 @@ Every pull request in every repository of the spot64-chess organisation is revie
 
 A stacked pull request (its base is another open pull request's branch) is reviewed like any other. It merges only into `main`: after its parent merges, the author rebases it onto `main` with `git rebase --onto origin/main <parent's last head> <branch>`, force-pushes and retargets it ([CONTRIBUTING.md rule 7](CONTRIBUTING.md#rules)). The new head has no `spot64/review` status. Review it under step 9, usually as a pure rebase checked with `git range-diff`. Block the merge if its diff against `main` still shows the parent's changes.
 
+A pull request into a `release/X.Y` branch ([CONTRIBUTING.md rule 7](CONTRIBUTING.md#rules)) is either a release prep, which only moves the version files and the change log to the next patch version, or a cherry-pick, reviewed as one. Every cherry-picked commit names its source with `(cherry picked from commit <sha>)`, and the source commit is on `origin/main`. In `git range-diff <sha>^! <commit>^!`, the added `(cherry picked from commit …)` and `Signed-off-by` lines and changed context lines (a space in the inner column) are expected; an added or removed patch line (`++`, `+-`, `-+`, `--`) that isn't a conflict resolution is a finding. Check the change log by eye as well: the pick's line must sit under the branch's `## [Unreleased]`, because a clean pick can land it in the section of a candidate that is already published. A change that doesn't fix a defect in the release is a finding. The same `spot64/review` status is required: the `release/*` ruleset copies `main`'s.
+
 The required probes address defects that automated tests alone can miss.
 
 ## Who reviews
