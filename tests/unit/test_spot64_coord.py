@@ -383,6 +383,51 @@ def test_hook_session_falls_back_to_its_own_status_when_the_rerun_fails(
     assert hook["hookSpecificOutput"]["additionalContext"] == "old status"
 
 
+def test_hook_session_reports_any_status_error_and_still_runs_gc(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def status() -> list[str]:
+        raise json.JSONDecodeError("Expecting value", "", 0)
+
+    monkeypatch.setenv("SPOT64_COORD_REFRESHED", "1")
+    monkeypatch.setattr(coord, "status_lines", status)
+    monkeypatch.setattr(coord, "gc", lambda *a, **k: ["removed /x/Spot64-pr1"])
+    monkeypatch.setattr(coord, "gc_repo", lambda: str(tmp_path))
+
+    assert coord.cmd_hook_session() == 0
+    text = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+    assert text.splitlines() == [
+        "spot64-coord: status unavailable "
+        "(JSONDecodeError: Expecting value: line 1 column 1 (char 0))",
+        "Finished worktrees removed by `spot64-coord gc`:",
+        "removed /x/Spot64-pr1",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("error", "shown"),
+    [(KeyError("items"), "KeyError: 'items'"), (SystemExit("gh failed"), "gh failed")],
+)
+def test_hook_session_reports_a_gc_error_after_the_status(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    error: BaseException,
+    shown: str,
+) -> None:
+    def gc(*args: Any, **kwargs: Any) -> list[str]:
+        raise error
+
+    monkeypatch.setenv("SPOT64_COORD_REFRESHED", "1")
+    monkeypatch.setattr(coord, "status_lines", lambda: ["status"])
+    monkeypatch.setattr(coord, "gc", gc)
+    monkeypatch.setattr(coord, "gc_repo", lambda: str(tmp_path))
+
+    assert coord.cmd_hook_session() == 0
+    text = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+    assert text == f"status\nspot64-coord gc did not run ({shown})"
+
+
 def test_escaped_titles_decode_back_to_the_title() -> None:
     title = "Tag\U000e0041 smile\U0001f600 rtl\u202e sep\u2028 lone\ud800 end"
 
