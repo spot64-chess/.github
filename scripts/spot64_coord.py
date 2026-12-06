@@ -1141,6 +1141,11 @@ def _is_hook_output(text: str) -> bool:
     )
 
 
+def _hook_error(error: BaseException) -> str:
+    """A session hook failure, for the session: gh's own message, else the type and message."""
+    return str(error) if isinstance(error, SystemExit) else f"{type(error).__name__}: {error}"
+
+
 def cmd_hook_session() -> int:
     if os.environ.get(_REFRESHED_ENV) != "1" and refresh_installed_copy():
         # This process still runs the old code. Run the new copy so this session's status
@@ -1162,16 +1167,18 @@ def cmd_hook_session() -> int:
             print(rerun.stdout, end="")
             return 0
         # Otherwise fall through: this copy's status is still better than none.
+    # The hook informs a starting session, so any failure is reported and the hook goes on;
+    # the direct commands still fail loudly.
     try:
         text = "\n".join(status_lines())
-    except SystemExit as error:
-        text = f"spot64-coord: status unavailable ({error})"
+    except (SystemExit, Exception) as error:
+        text = f"spot64-coord: status unavailable ({_hook_error(error)})"
     try:
         removed = [line for line in gc(gc_repo(), apply=True) if line.startswith("removed ")]
         if removed:
             text += "\nFinished worktrees removed by `spot64-coord gc`:\n" + "\n".join(removed)
-    except (SystemExit, OSError, subprocess.TimeoutExpired) as error:
-        text += f"\nspot64-coord gc did not run ({error})"
+    except (SystemExit, Exception) as error:
+        text += f"\nspot64-coord gc did not run ({_hook_error(error)})"
     print(
         json.dumps(
             {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
