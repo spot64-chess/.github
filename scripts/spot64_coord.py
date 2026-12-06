@@ -253,6 +253,7 @@ def boards() -> tuple[Board, ...]:
 
 @cache
 def machines() -> list[str]:
+    # `gh label list --search` prints nothing, not `[]`, when a repository has no match.
     return sorted(
         {
             label["name"].split(":", 1)[1]
@@ -270,6 +271,7 @@ def machines() -> list[str]:
                     "--json",
                     "name",
                 )
+                or "[]"
             )
             if label["name"].startswith("machine:")
         }
