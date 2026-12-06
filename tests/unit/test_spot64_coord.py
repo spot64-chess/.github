@@ -710,3 +710,19 @@ def test_gc_uses_the_checkouts_repo_for_pr_and_review_status(
 
     assert calls[0][:4] == ("pr", "list", "-R", "spot64-chess/website")
     assert calls[1][:2] == ("api", f"repos/spot64-chess/website/commits/{head}/statuses")
+
+
+def test_machines_skip_a_repository_without_machine_labels(monkeypatch: pytest.MonkeyPatch) -> None:
+    # `gh label list --search` prints nothing at all for a repository with no match.
+    labels = {"spot64-chess/spot64": [{"name": "machine:mac"}], "spot64-chess/planning": None}
+    monkeypatch.setattr(coord, "repositories", lambda: tuple(labels))
+    monkeypatch.setattr(
+        coord,
+        "gh",
+        lambda *args, **kwargs: json.dumps(labels[args[3]]) if labels[args[3]] else "",
+    )
+    coord.machines.cache_clear()
+    try:
+        assert coord.machines() == ["mac"]
+    finally:
+        coord.machines.cache_clear()
