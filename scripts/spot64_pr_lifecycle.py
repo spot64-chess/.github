@@ -26,6 +26,12 @@ ORG = "spot64-chess"
 REQUIRED_CHECKS = {"spot64": "Gate", ".github": "Gate", "website": "Validate site"}
 REVIEW_CONTEXT = "spot64/review"
 RUN_URL = re.compile(r"/actions/runs/(\d+)(?:/|$)")
+CHECK_RUN_URL = re.compile(r"/check-runs/(\d+)$")
+SUPERSESSION = re.compile(r"Canceling since a higher priority waiting request for .+ exists")
+INFRA_FAILURE = re.compile(
+    r"The job was (?:not started because of|cancell?ed due to) an infrastructure failure\b",
+    re.IGNORECASE,
+)
 FORCE_PUSH_QUERY = """
 query($owner:String!, $repo:String!, $number:Int!, $endCursor:String) {
   repository(owner:$owner, name:$repo) {
@@ -161,6 +167,88 @@ def prior_attempts(path: str, run: Record) -> list[Record]:
     ]
 
 
+def final_required_check(
+    pr: PullRequest, required_check: str, checks: list[Record] | None
+) -> Record | None:
+    """Return only the last successful required-check state observed before merge."""
+    required = [
+        row
+        for row in checks or []
+        if row["name"] == required_check and pr.in_lifetime(row.get("completed_at"))
+    ]
+    check = max(required, key=lambda r: (timestamp(r["completed_at"]), r["id"]), default=None)
+    return check if check and check["conclusion"] == "success" else None
+
+
+def attempt_key(run: Record) -> tuple[int, int]:
+    return run["id"], run["run_attempt"]
+
+
+def check_run_id(job: Record) -> int | None:
+    match = CHECK_RUN_URL.search(job.get("check_run_url") or "")
+    return int(match[1]) if match else None
+
+
+def job_timings(check: Record | None, jobs: list[Record]) -> tuple[Metric, Metric]:
+    """Longest individual job queue and execution before the matching required check.
+
+    A skipped job does not use a runner. Other jobs with incomplete timing evidence
+    make the affected aggregate unavailable, not an apparent zero.
+    """
+    if check is None:
+        return None, None
+    gate = next((job for job in jobs if check_run_id(job) == check["id"]), None)
+    if (
+        not gate
+        or gate.get("conclusion") != "success"
+        or not gate.get("completed_at")
+        or timestamp(gate["completed_at"]) != timestamp(check["completed_at"])
+    ):
+        return None, None
+    completed = timestamp(gate["completed_at"])
+    queues: list[Metric] = []
+    executions: list[Metric] = []
+    for job in jobs:
+        if job.get("conclusion") == "skipped":
+            continue
+        if not job.get("completed_at"):
+            return None, None  # cannot determine whether this job preceded the gate
+        end = timestamp(job["completed_at"])
+        if end > completed:
+            continue
+        created = timestamp(job["created_at"]) if job.get("created_at") else None
+        started = timestamp(job["started_at"]) if job.get("started_at") else None
+        queues.append(duration(created, started))
+        executions.append(duration(started, end))
+
+    def maximum(values: list[Metric]) -> Metric:
+        return (
+            max(value for value in values if value is not None)
+            if values and None not in values
+            else None
+        )
+
+    return maximum(queues), maximum(executions)
+
+
+def cancellation_cause(annotations: list[Record]) -> str:
+    """Classify only explicit failure annotation messages, not timing or head changes."""
+    evidence: set[str] = set()
+    for annotation in annotations:
+        if annotation.get("annotation_level") != "failure":
+            continue
+        message = (annotation.get("message") or "").strip()
+        if SUPERSESSION.fullmatch(message):
+            evidence.add("supersession")
+        elif INFRA_FAILURE.match(message):
+            evidence.add("infrastructure")
+    return evidence.pop() if len(evidence) == 1 else "unknown"
+
+
+def completed_in_lifetime(pr: PullRequest, run: Record) -> bool:
+    return run.get("status") == "completed" and pr.in_lifetime(run.get("updated_at"))
+
+
 def collect(pr: PullRequest, required_check: str) -> Observation:
     """Fetch paginated read-only GitHub records, retaining unavailable sources."""
     missing: list[str] = []
@@ -214,8 +302,62 @@ def collect(pr: PullRequest, required_check: str) -> Observation:
         "check_runs",
         filter="all",
     )
+    check = final_required_check(pr, required_check, checks)
+    run_match = RUN_URL.search(check.get("details_url") or "") if check else None
+    timing_jobs: list[Record] = []
+    cancellation_causes: dict[tuple[int, int], str] = {}
+    for run in attempts:
+        run_id, number = attempt_key(run)
+        cancelled = run.get("conclusion") == "cancelled" and completed_in_lifetime(pr, run)
+        gate_candidate = (
+            run_match is not None
+            and str(run_id) == run_match[1]
+            and run["head_sha"] == pr.final_head
+        )
+        if not (cancelled or gate_candidate):
+            continue
+        jobs = fetch(
+            f"jobs:{run_id}/{number}",
+            rest_pages,
+            f"{path}/actions/runs/{run_id}/attempts/{number}/jobs",
+            "jobs",
+        )
+        if jobs is None:
+            continue
+        if gate_candidate and check and any(check_run_id(job) == check["id"] for job in jobs):
+            timing_jobs = jobs
+        if cancelled:
+            annotations: list[Record] = []
+            complete = True
+            for job in jobs:
+                if job.get("conclusion") != "cancelled":
+                    continue
+                check_id = check_run_id(job)
+                if check_id is None:
+                    complete = False
+                    continue
+                rows = fetch(
+                    f"annotations:{check_id}",
+                    rest_pages,
+                    f"{path}/check-runs/{check_id}/annotations",
+                )
+                if rows is None:
+                    complete = False
+                else:
+                    annotations.extend(rows)
+            if complete:
+                cancellation_causes[attempt_key(run)] = cancellation_cause(annotations)
     metrics = measure(
-        pr, required_check, lifetime_reviews, lifetime_pushes, statuses, checks, attempts, heads
+        pr,
+        required_check,
+        lifetime_reviews,
+        lifetime_pushes,
+        statuses,
+        checks,
+        attempts,
+        heads,
+        timing_jobs,
+        cancellation_causes,
     )
     if reviews is None:
         metrics["approval_s"] = None
@@ -227,7 +369,14 @@ def collect(pr: PullRequest, required_check: str) -> Observation:
     if runs is None or any(source.startswith("prior attempts:") for source in missing):
         # A missing historical attempt could have started or completed before
         # merge; we cannot substitute the run's current attempt number.
-        for metric in ("ci_repeats_observed", "ci_cancellations_observed", "infra_cancellations"):
+        for metric in (
+            "ci_repeats_observed",
+            "ci_cancellations_observed",
+            "supersession_cancellations",
+            "unknown_cancellations",
+            "infra_cancellations_observed",
+            "infra_cancellations",
+        ):
             metrics[metric] = None
     return Observation(pr, metrics, tuple(sorted(heads)), tuple(missing))
 
@@ -241,6 +390,8 @@ def measure(
     checks: list[Record] | None,
     runs: list[Record],
     heads: set[str],
+    jobs: list[Record] | None = None,
+    cancellation_causes: dict[tuple[int, int], str] | None = None,
 ) -> dict[str, Metric]:
     rounds = {
         row["id"]: (head, row)
@@ -268,35 +419,15 @@ def measure(
         ),
         default=None,
     )
-    # The final pre-merge completion, not a superseded success or a post-merge rerun.
-    required = [
-        row
-        for row in checks or []
-        if row["name"] == required_check and pr.in_lifetime(row.get("completed_at"))
-    ]
-    check = max(required, key=lambda r: (timestamp(r["completed_at"]), r["id"]), default=None)
-    ci = timestamp(check["completed_at"]) if check and check["conclusion"] == "success" else None
-    run_match = RUN_URL.search(check.get("details_url") or "") if ci and check else None
-    # A linked attempt's start and end bracket the Gate completion. Creation
-    # is for the original attempt only; a rerun has no separate enqueue time.
-    run = next(
-        (
-            r
-            for r in runs
-            if run_match
-            and str(r["id"]) == run_match[1]
-            and r.get("run_started_at")
-            and ci
-            and timestamp(r["run_started_at"]) <= ci <= timestamp(r["updated_at"])
-        ),
-        None,
-    )
-    queue = execution = None
-    if run and pr.in_lifetime(run["run_started_at"]):
-        started = timestamp(run["run_started_at"])
-        if run["run_attempt"] == 1:
-            queue = duration(timestamp(run["created_at"]), started)
-        execution = duration(started, ci)
+    check = final_required_check(pr, required_check, checks)
+    ci = timestamp(check["completed_at"]) if check else None
+    queue, execution = job_timings(check, jobs or [])
+    review_elapsed, ci_elapsed = pr.elapsed(reviewed), pr.elapsed(ci)
+    first_gate = ci_wait = review_wait = None
+    if review_elapsed is not None and ci_elapsed is not None:
+        first_gate = min(review_elapsed, ci_elapsed)
+        ci_wait = max(ci_elapsed - review_elapsed, 0)
+        review_wait = max(review_elapsed - ci_elapsed, 0)
 
     attempts = Counter[tuple[int, str]]()
     for row in runs:
@@ -306,20 +437,26 @@ def measure(
         if pr.in_lifetime(event_at):
             attempts[row["workflow_id"], row["head_sha"]] += 1
     repeats = sum(n - 1 for n in attempts.values())
-    completed_runs = [
-        r for r in runs if r.get("status") == "completed" and pr.in_lifetime(r.get("updated_at"))
-    ]
-    cancellations = sum(r.get("conclusion") == "cancelled" for r in completed_runs)
-    # GitHub does not provide a reliable machine-readable cause of cancellation.
-    infra = None if cancellations or not completed_runs else 0
+    completed_runs = [r for r in runs if completed_in_lifetime(pr, r)]
+    cause_counts = Counter(
+        (cancellation_causes or {}).get(attempt_key(r), "unknown")
+        for r in completed_runs
+        if r.get("conclusion") == "cancelled"
+    )
+    infra = (
+        None if cause_counts["unknown"] or not completed_runs else cause_counts["infrastructure"]
+    )
     return {
         "first_review_observed_s": pr.elapsed(first_review),
-        "final_review_s": pr.elapsed(reviewed),
-        "required_ci_s": pr.elapsed(ci),
+        "final_review_s": review_elapsed,
+        "required_ci_s": ci_elapsed,
         "approval_s": pr.elapsed(approval),
         "merge_s": pr.elapsed(pr.merged_at),
         "queue_s": queue,
-        "execution_to_gate_s": execution,
+        "execution_s": execution,
+        "opening_to_first_gate_s": first_gate,
+        "ci_after_review_s": ci_wait,
+        "review_after_ci_s": review_wait,
         "after_review_and_ci_s": duration(max(reviewed, ci), pr.merged_at)
         if reviewed and ci
         else None,
@@ -332,7 +469,10 @@ def measure(
             for _, row in rounds.values()
         ),
         "ci_repeats_observed": repeats if runs else None,
-        "ci_cancellations_observed": cancellations if runs else None,
+        "ci_cancellations_observed": sum(cause_counts.values()) if runs else None,
+        "supersession_cancellations": cause_counts["supersession"] if runs else None,
+        "unknown_cancellations": cause_counts["unknown"] if runs else None,
+        "infra_cancellations_observed": cause_counts["infrastructure"] if runs else None,
         "infra_cancellations": infra,
     }
 
@@ -343,8 +483,11 @@ METRICS = {
     "required_ci_s": "Opening → successful final-head required CI (min)",
     "approval_s": "Opening → first recorded final-head approval (min)",
     "merge_s": "Opening → merge (min)",
-    "queue_s": "CI creation → start, first attempt (min)",
-    "execution_to_gate_s": "CI attempt start → required check completion (min)",
+    "queue_s": "Longest individual job queue before/including required check (min)",
+    "execution_s": "Longest individual job execution before/including required check (min)",
+    "opening_to_first_gate_s": "Opening → first of CI and final review passing (min)",
+    "ci_after_review_s": "Additional CI wait after review passed (min)",
+    "review_after_ci_s": "Additional review wait after CI passed (min)",
     "after_review_and_ci_s": "Both review and CI passed → merge (min)",
     "review_rounds_observed": "Observed terminal review statuses",
     "head_changes_lower_bound": "Distinct observed heads minus one (lower bound)",
@@ -352,6 +495,9 @@ METRICS = {
     "declared_rebases_observed": "Observed review statuses declaring a rebase",
     "ci_repeats_observed": "Observed extra CI attempts on the same workflow/head",
     "ci_cancellations_observed": "Observed cancelled CI attempts",
+    "supersession_cancellations": "Observed cancellations attributed to concurrency supersession",
+    "unknown_cancellations": "Observed cancellations of unknown cause",
+    "infra_cancellations_observed": "Observed cancellations with explicit infrastructure evidence",
     "infra_cancellations": "Cancellations attributed to infrastructure (unknown cause → missing)",
 }
 
@@ -381,16 +527,18 @@ def summary(observations: list[Observation], metric: str) -> Record:
 
 def recommendations(observations: list[Observation]) -> list[str]:
     candidates = {
-        "final_review_s": "Inspect review scheduling and time spent waiting for a fresh review.",
-        "required_ci_s": "Inspect CI queue and execution timings, then target the slow jobs.",
+        "opening_to_first_gate_s": (
+            "Inspect initial head preparation, CI job timings and review work; "
+            "this interval cannot be attributed to a single cause."
+        ),
+        "ci_after_review_s": "Inspect CI queue and execution timings, then target the slow jobs.",
+        "review_after_ci_s": "Inspect review scheduling after CI passed.",
         "after_review_and_ci_s": "Inspect final approval and merge handoff delays.",
     }
-    # Compare review and CI only on paired observations; neither duration is
-    # exclusive and both can overlap. Do not rank disjoint samples.
+    # Compare mutually exclusive, non-overlapping intervals on the same PRs.
+    # The first interval may contain concurrent work; its attribution is unknown.
     paired = [
-        r
-        for r in observations
-        if r.metrics["final_review_s"] is not None and r.metrics["required_ci_s"] is not None
+        r for r in observations if all(r.metrics[metric] is not None for metric in candidates)
     ]
     ranked = {key: summary(paired, key)["p50"] for key in candidates}
     known = {key: value for key, value in ranked.items() if value is not None}
@@ -398,17 +546,27 @@ def recommendations(observations: list[Observation]) -> list[str]:
     if known:
         longest = max(known, key=known.__getitem__)
         result.append(
-            f"On {len(paired)} paired observations, the largest stage median was "
+            f"On {len(paired)} paired observations, "
+            "the largest non-overlapping interval median was "
             f"{METRICS[longest]} ({known[longest]:.1f}). {candidates[longest]}"
         )
+        if longest == "opening_to_first_gate_s":
+            first_ci = sum(bool(r.metrics["review_after_ci_s"]) for r in paired)
+            first_review = sum(bool(r.metrics["ci_after_review_s"]) for r in paired)
+            result.append(
+                f"CI passed first on {first_ci}, review first on {first_review}, "
+                f"tied on {len(paired) - first_ci - first_review}; "
+                "these are milestones, not causes."
+            )
     else:
         result.append("Not enough paired CI/review evidence to rank delays.")
     if any(r.metrics["ci_repeats_observed"] for r in observations):
         result.append("Inspect repeated same-head attempts to separate test failures from reruns.")
-    if any(r.metrics["infra_cancellations"] is None for r in observations):
+    if any(r.metrics["infra_cancellations_observed"] for r in observations):
+        result.append("Investigate cancellation attempts with explicit infrastructure evidence.")
+    if any(r.metrics["unknown_cancellations"] for r in observations):
         result.append(
-            "Capture cancellation causes and historical attempt evidence "
-            "before changing infrastructure."
+            "Capture evidence of unclassified cancellation causes before attributing them."
         )
     result.append("These observations do not justify relaxing review, approval or merge rules.")
     return result
@@ -469,12 +627,21 @@ def report(repository: str, required_check: str, observations: list[Observation]
             "- CI runs are attributed by explicit PR links or known SHA plus source "
             "repository/branch. Unattributed runs are omitted. The required CI metric uses the "
             "named final-head check, not any passing job.",
-            "- Queue measurements require a matched first attempt; execution is measured from "
-            "the matched attempt's start to the required check, not the entire workflow. "
-            "Historical attempts are fetched separately. Cancellation causes are unavailable; "
-            "zero counts mean none observed, not guaranteed absence.",
-            "- Stage durations overlap. The lag after both CI and review may include approval, "
-            "stale-head or other merge waiting; it is not an exclusive approval delay.",
+            "- Job queue is created → started; execution is started → completed. Both metrics "
+            "are the maximum individual non-skipped job duration before or including the exact "
+            "required check in its matched attempt. Jobs may run in parallel; do not add these "
+            "maxima or interpret them as total workflow or critical-path time. Waiting before "
+            "job creation is not measured. Missing timestamps, jobs or links produce missing "
+            "measurements, not zero.",
+            "- Historical attempts are fetched separately. Cancellation classification uses "
+            "explicit failure annotations from cancelled jobs: supersession by a higher priority "
+            "request or explicit infrastructure failure. Unclassified/conflicting/unavailable "
+            "cause evidence remains unknown; confirmed counts are lower bounds. The infrastructure "
+            "total is missing when any cancellation cause is unknown.",
+            "- Opening-to-gate milestones overlap. Recommendations rank only opening to the first "
+            "passing milestone, residual waits for the other gate, and time after both passed. "
+            "Initial elapsed time is not attributed to a single cause; the final interval may "
+            "include approval, stale-head or other merge waiting.",
             "- Failed source fetches: "
             f"{', '.join(f'{k}={v}' for k, v in sorted(failures.items())) or 'none'}.",
             "",
