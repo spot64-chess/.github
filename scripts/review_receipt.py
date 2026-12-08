@@ -8,11 +8,13 @@ references to receipt-local evidence IDs. Each evidence entry has a unique ID,
 result/description, and a state:
 
 * commands: observed or unavailable (at least one observed result required)
-* ci: passed, failed, skipped, pending or unavailable
+* ci: passed, failed, skipped, delegated, pending or unavailable
 * artifacts: available or unavailable (HTTPS references only)
 
 Empty ci/artifacts lists mean none delegated/referenced; empty limitations means
-none reported. Skipped CI is not acceptance evidence. All fields are required;
+none reported. Delegated CI records checks left to CI without claiming a result;
+neither delegated nor skipped CI is acceptance evidence. Failed CI may support
+an unmet criterion, not a met one. All fields are required;
 strings are printable single lines. See tests/fixtures/review_receipt_pr10.json
 for a full receipt transcribed from a public review. Save the JSON separately
 from the existing procedure comment (e.g. copy a companion JSON code block into
@@ -105,20 +107,20 @@ class Inspection:
             pass
         self.problem(path, "expected an HTTPS reference without credentials")
 
-    def evidence(self, receipt: dict[str, object]) -> dict[str, bool]:
-        available: dict[str, bool] = {}
+    def evidence(self, receipt: dict[str, object]) -> dict[str, str | None]:
+        available: dict[str, str | None] = {}
         sections = (
             ("commands", "command", ("observed", "unavailable"), ("observed",)),
             (
                 "ci",
                 "check",
-                ("passed", "failed", "skipped", "pending", "unavailable"),
-                ("passed", "failed", "skipped"),
+                ("passed", "failed", "skipped", "delegated", "pending", "unavailable"),
+                ("passed", "failed", "skipped", "delegated"),
             ),
             ("artifacts", "url", ("available", "unavailable"), ("available",)),
         )
         observed_command = False
-        for section, name, states, terminal in sections:
+        for section, name, states, complete_states in sections:
             for index, item in enumerate(self.entries(receipt.get(section), section)):
                 path = f"{section}[{index}]"
                 before = len(self.problems)
@@ -130,22 +132,24 @@ class Inspection:
                     self.text(record.get(name), f"{path}.{name}")
                 self.text(record.get("result"), f"{path}.result")
                 state = self.choice(record.get("state"), f"{path}.state", states)
-                if state is not None and state not in terminal:
+                if state is not None and state not in complete_states:
                     self.problem(path, "evidence unavailable or not yet observed")
                 usable = len(self.problems) == before
                 if identifier is not None:
                     if identifier in available:
                         self.problem(f"{path}.id", "duplicate evidence ID")
-                        available[identifier] = False
+                        available[identifier] = None
                     else:
-                        available[identifier] = usable and state != "skipped"
+                        available[identifier] = (
+                            state if usable and state not in ("skipped", "delegated") else None
+                        )
                         if section == "commands" and usable:
                             observed_command = True
         if not observed_command:
             self.problem("commands", "no observed command with a result")
         return available
 
-    def issues(self, values: object, expected: set[str], available: dict[str, bool]) -> None:
+    def issues(self, values: object, expected: set[str], available: dict[str, str | None]) -> None:
         recorded: set[str] = set()
         for index, item in enumerate(self.entries(values, "linked_issues")):
             path = f"linked_issues[{index}]"
@@ -163,7 +167,7 @@ class Inspection:
         if recorded != expected:
             self.problem("linked_issues", "does not match independently supplied linked issues")
 
-    def criterion(self, value: object, path: str, available: dict[str, bool]) -> None:
+    def criterion(self, value: object, path: str, available: dict[str, str | None]) -> None:
         record = self.record(value, path, {"criterion", "outcome", "evidence"})
         self.text(record.get("criterion"), f"{path}.criterion")
         outcome = self.choice(
@@ -175,8 +179,12 @@ class Inspection:
         for index, ref in enumerate(refs):
             ref_path = f"{path}.evidence[{index}]"
             ref_id = self.text(ref, ref_path, IDENTIFIER)
-            if ref_id is not None and not available.get(ref_id):
-                self.problem(ref_path, "evidence reference missing or unavailable")
+            if ref_id is not None:
+                state = available.get(ref_id)
+                if state is None:
+                    self.problem(ref_path, "evidence reference missing or unavailable")
+                elif state == "failed" and outcome == "met":
+                    self.problem(ref_path, "failed check cannot support a met acceptance criterion")
         if outcome == "unverified":
             self.problem(path, "acceptance criterion unverified")
         if outcome == "unmet" and self.reported_verdict == "pass":

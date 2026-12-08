@@ -105,14 +105,49 @@ def test_unavailable_evidence_visible_even_for_blocking(
         assert any("evidence reference missing or unavailable" in p for p in result.problems)
 
 
-def test_skipped_ci_is_documented_but_cannot_supply_acceptance_evidence(
-    receipt: dict[str, Any],
+@pytest.mark.parametrize("state", ["skipped", "delegated"])
+def test_unrun_ci_is_documented_but_cannot_supply_acceptance_evidence(
+    receipt: dict[str, Any], state: str
 ) -> None:
-    receipt["ci"][0]["state"] = "skipped"
-    receipt["ci"][0]["result"] = "Outside the scope of this review."
+    receipt["ci"][0]["state"] = state
+    receipt["ci"][0]["result"] = "Not run in this review."
     assert inspect(receipt).complete
     receipt["linked_issues"][0]["criteria"][0]["evidence"] = ["gate"]
-    assert not inspect(receipt).complete
+    result = inspect(receipt)
+    assert not result.complete
+    assert any("evidence reference missing or unavailable" in p for p in result.problems)
+
+
+@pytest.mark.parametrize("state", ["pending", "unavailable"])
+def test_unobserved_ci_cannot_supply_acceptance_evidence(
+    receipt: dict[str, Any], state: str
+) -> None:
+    receipt["ci"][0]["state"] = state
+    receipt["linked_issues"][0]["criteria"][0]["evidence"] = ["gate"]
+    result = inspect(receipt)
+    assert not result.complete
+    assert any("evidence reference missing or unavailable" in p for p in result.problems)
+
+
+@pytest.mark.parametrize("references", [["gate"], ["hook-probes", "gate"]])
+def test_failed_check_can_support_unmet_but_not_met(
+    receipt: dict[str, Any], references: list[str]
+) -> None:
+    receipt["ci"][0]["state"] = "failed"
+    receipt["ci"][0]["result"] = "Gate failed."
+    criterion = receipt["linked_issues"][0]["criteria"][0]
+    criterion["evidence"] = references
+    result = inspect(receipt)
+    assert result.reported_verdict == "pass"
+    assert not result.complete
+    assert any(
+        "failed check cannot support a met acceptance criterion" in p for p in result.problems
+    )
+    criterion["outcome"] = "unmet"
+    assert not inspect(receipt).complete  # A pass still conflicts with an unmet criterion.
+    receipt["verdict"] = "blocking"
+    assert inspect(receipt).complete
+    assert inspect(receipt).reported_verdict == "blocking"
 
 
 @pytest.mark.parametrize("reference", ["no-such-probe", "", None])
