@@ -10,12 +10,18 @@ import re
 import subprocess
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import quote
 
 ORG = "spot64-chess"
 POLICY = f"https://github.com/{ORG}/.github/blob/main/CONTRIBUTING.md"
 PROCEDURE = f"https://github.com/{ORG}/.github/blob/main/review-procedure.md"
 APP_POLICY = f"https://github.com/{ORG}/spot64/blob/main/CONTRIBUTING.md"
 KNOWN_RANGE = f"https://github.com/{ORG}/.github/issues/4"
+PRIVATE_SCOPE = "private repositories"
+CONTRIBUTION_FILE_GUIDANCE = (
+    "https://docs.github.com/en/communities/setting-up-your-project-for-healthy-contributions/"
+    "setting-guidelines-for-repository-contributors#adding-a-contributingmd-file"
+)
 # Organisation CONTRIBUTING.md: Working across machines, Rules 7 and 10.
 REPOS = {".github": ("Gate", 3), "spot64": ("Gate", 1), "website": ("Validate site", 2)}
 MACHINES = {"linux-5090", "windows-4080", "mac", "mac-old"}
@@ -54,7 +60,7 @@ class Audit:
     def private(self) -> None:
         self.findings.append(
             Finding(
-                "private repositories",
+                PRIVATE_SCOPE,
                 "enforcement and plan eligibility",
                 "unknown",
                 f"{POLICY}#working-across-machines; public-only audit; private plan and "
@@ -73,7 +79,7 @@ def gh(*args: str) -> Any:
 
 
 def contents(repo: str, path: str) -> str | None:
-    value = gh("api", f"repos/{ORG}/{repo}/contents/{path}")
+    value = gh("api", f"repos/{ORG}/{repo}/contents/{quote(path, safe='/')}")
     if not isinstance(value, dict) or value.get("encoding") != "base64":
         return None
     try:
@@ -156,8 +162,21 @@ def contribution_file(repo: str) -> tuple[str | None, bool]:
         entries = gh("api", f"{scope}/{directory}") if directory else root
         if not isinstance(entries, list) or len(entries) >= 1000:
             return None, False
-        if any(item.get("name") == "CONTRIBUTING.md" for item in entries):
-            path = f"{directory}/CONTRIBUTING.md" if directory else "CONTRIBUTING.md"
+        # GitHub documents a case-insensitive CONTRIBUTING name, with or
+        # without an extension. Rich-text rendering support is separate.
+        candidates = [
+            name
+            for item in entries
+            if isinstance(name := item.get("name"), str)
+            and name.partition(".")[0].casefold() == "contributing"
+            and item.get("type") != "dir"
+        ]
+        if len(candidates) > 1:
+            # GitHub documents directory precedence, not same-directory ties.
+            return None, False
+        if candidates:
+            name = candidates[0]
+            path = f"{directory}/{name}" if directory else name
             return contents(repo, path), False
     return None, True
 
@@ -181,7 +200,7 @@ def contributions(
     absent: bool,
     canonical: bool | None,
 ) -> None:
-    source = f"{POLICY} (DCO; Working across machines; rule 5)"
+    source = f"{POLICY} (DCO; Working across machines; rule 5); {CONTRIBUTION_FILE_GUIDANCE}"
     if repo != ".github" and absent:
         # GitHub inherits the public .github community health file when no
         # repository-local file exists. Absence alone is not a policy discrepancy.
@@ -353,6 +372,16 @@ def collect() -> list[Finding]:
     return audit.findings
 
 
+def summary(findings: list[Finding]) -> str:
+    public = [finding for finding in findings if finding.scope != PRIVATE_SCOPE]
+    counts = [
+        f"{state}={sum(f.state == state for f in public)}"
+        for state in ("compliant", "drift", "unknown")
+    ]
+    counts.append(f"private-limitations={len(findings) - len(public)}")
+    return "; ".join(counts)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--summary", action="store_true", help="Only report aggregate counts")
@@ -361,12 +390,7 @@ def main() -> None:
     if not args.summary:
         for finding in findings:
             print(f"{finding.state}: {finding.scope}: {finding.check} [{finding.source}]")
-    print(
-        "; ".join(
-            f"{state}={sum(f.state == state for f in findings)}"
-            for state in ("compliant", "drift", "unknown")
-        )
-    )
+    print(summary(findings))
 
 
 if __name__ == "__main__":
