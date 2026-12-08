@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Local, read-only governance audit. No output is published or applied to GitHub."""
 
+from __future__ import annotations
+
 import argparse
 import base64
 import json
 import re
 import subprocess
 from dataclasses import dataclass
+from typing import Any
 
 ORG = "spot64-chess"
 POLICY = f"https://github.com/{ORG}/.github/blob/main/CONTRIBUTING.md"
@@ -26,7 +29,10 @@ RULE_PATHS = {
 }
 STATUSES = {"Todo", "In progress", "In review", "Done"}
 LABELS = {f"{prefix}:{machine}" for prefix in ("machine", "needs") for machine in MACHINES}
-LABELS |= {f"needs-test:{machine.split('-')[0]}" for machine in MACHINES}
+# Rule 5 names the manual cross-OS checks; Linux is covered by CI.
+LABELS |= {"needs-test:windows", "needs-test:mac"}
+
+JsonObject = dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -38,14 +44,14 @@ class Finding:
 
 
 class Audit:
-    def __init__(self):
+    def __init__(self) -> None:
         self.findings: list[Finding] = []
 
-    def check(self, scope, check, matches, source):
+    def check(self, scope: str, check: str, matches: bool | None, source: str) -> None:
         state = "unknown" if matches is None else "compliant" if matches else "drift"
         self.findings.append(Finding(scope, check, state, source))
 
-    def private(self):
+    def private(self) -> None:
         self.findings.append(
             Finding(
                 "private repositories",
@@ -57,7 +63,7 @@ class Audit:
         )
 
 
-def gh(*args):
+def gh(*args: str) -> Any:
     """Only this module's fixed read-only queries reach the CLI; errors are unknown."""
     try:
         result = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=15)
@@ -66,7 +72,7 @@ def gh(*args):
         return None
 
 
-def contents(repo, path):
+def contents(repo: str, path: str) -> str | None:
     value = gh("api", f"repos/{ORG}/{repo}/contents/{path}")
     if not isinstance(value, dict) or value.get("encoding") != "base64":
         return None
@@ -76,7 +82,7 @@ def contents(repo, path):
         return None
 
 
-def field_check(fields, name, expected):
+def field_check(fields: list[JsonObject] | None, name: str, expected: set[str]) -> bool | None:
     if fields is None:
         return None
     selected = [field for field in fields if field.get("name") == name]
@@ -87,27 +93,38 @@ def field_check(fields, name, expected):
     )
 
 
-def rule_checks(audit, scope, ruleset, ci, branch):
+def rule_checks(audit: Audit, scope: str, ruleset: JsonObject | None, ci: str, branch: str) -> None:
     source = f"{POLICY}#rules (rule 7)"
     if ruleset is None:
         for name in ("active branch protection", "required checks", "code-owner review"):
             audit.check(scope, name, None, source)
         return
-    conditions = ruleset.get("conditions", {}).get("ref_name", {})
-    include = conditions.get("include", [])
+    conditions = ruleset.get("conditions", {})
+    ref_name = conditions.get("ref_name", {}) if isinstance(conditions, dict) else None
+    include = ref_name.get("include", []) if isinstance(ref_name, dict) else None
+    exclude = ref_name.get("exclude", []) if isinstance(ref_name, dict) else None
+    target: bool | None
     target = (
-        "~DEFAULT_BRANCH" in include or "refs/heads/main" in include
-        if branch == "main"
-        else "refs/heads/release/*" in include
+        None
+        if include is None or exclude is None
+        else (
+            "~DEFAULT_BRANCH" in include or "refs/heads/main" in include
+            if branch == "main"
+            else "refs/heads/release/*" in include
+        )
     )
     rules = {rule["type"]: rule.get("parameters", {}) for rule in ruleset.get("rules", [])}
     audit.check(
         scope,
         "active branch protection",
-        ruleset.get("enforcement") == "active"
-        and target
-        and not conditions.get("exclude")
-        and "pull_request" in rules,
+        None
+        if target is None
+        else (
+            ruleset.get("enforcement") == "active"
+            and target
+            and not exclude
+            and "pull_request" in rules
+        ),
         source,
     )
     checks = rules.get("required_status_checks", {}).get("required_status_checks", [])
@@ -127,35 +144,61 @@ def rule_checks(audit, scope, ruleset, ci, branch):
     )
 
 
-def contributions(audit, repo, root, contribution):
+def contribution_file(repo: str) -> tuple[str | None, bool]:
+    """Read an eligible repository-local community file; distinguish absent from unknown."""
+    scope = f"repos/{ORG}/{repo}/contents"
+    root = gh("api", scope)
+    if not isinstance(root, list) or len(root) >= 1000:
+        return None, False
+    for directory in (".github", "", "docs"):
+        if directory and not any(item.get("name") == directory for item in root):
+            continue
+        entries = gh("api", f"{scope}/{directory}") if directory else root
+        if not isinstance(entries, list) or len(entries) >= 1000:
+            return None, False
+        if any(item.get("name") == "CONTRIBUTING.md" for item in entries):
+            path = f"{directory}/CONTRIBUTING.md" if directory else "CONTRIBUTING.md"
+            return contents(repo, path), False
+    return None, True
+
+
+def contribution_matches(repo: str, text: str | None, absent: bool) -> bool | None:
+    if text is None:
+        return False if absent else None
+    if repo == ".github":
+        return "Signed-off-by" in text and "Working across machines" in text
+    return (
+        "Signed-off-by" in text
+        and "working-across-machines" in text
+        and ".github/blob/main/CONTRIBUTING.md" in text
+    )
+
+
+def contributions(
+    audit: Audit,
+    repo: str,
+    contribution: str | None,
+    absent: bool,
+    canonical: bool | None,
+) -> None:
     source = f"{POLICY} (DCO; Working across machines; rule 5)"
-    if contribution is None:
+    if repo != ".github" and absent:
+        # GitHub inherits the public .github community health file when no
+        # repository-local file exists. Absence alone is not a policy discrepancy.
+        audit.check(repo, "inherited contribution instructions", canonical, source)
+    else:
         audit.check(
             repo,
             "contribution instructions",
-            None
-            if root is None
-            else False
-            if not any(item.get("name") == "CONTRIBUTING.md" for item in root)
-            else None,
+            contribution_matches(repo, contribution, absent),
             source,
         )
-        return
-    if repo == ".github":
-        matches = "Signed-off-by" in contribution and "Working across machines" in contribution
-    else:
-        matches = (
-            "Signed-off-by" in contribution
-            and "working-across-machines" in contribution
-            and ".github/blob/main/CONTRIBUTING.md" in contribution
-        )
-    audit.check(repo, "contribution instructions", matches, source)
 
 
-def owner_declarations(repo, owners):
+def owner_declarations(repo: str, owners: str | None) -> bool | None:
     if owners is None:
         return None
-    entries = {}
+    entries: dict[str, set[str]] = {}
     for line in owners.splitlines():
         parts = line.split("#", 1)[0].split()
         if parts:
@@ -163,7 +206,7 @@ def owner_declarations(repo, owners):
     return all(entries.get(path) == {"@Mathews-Tom"} for path in RULE_PATHS[repo])
 
 
-def board_link(repo, board):
+def board_link(repo: str, board: int) -> bool | None:
     query = """
       query($org: String!, $number: Int!) {
         organization(login: $org) {
@@ -192,7 +235,7 @@ def board_link(repo, board):
         return None
 
 
-def guardrail_range(audit, procedure, app):
+def guardrail_range(audit: Audit, procedure: str | None, app: str | None) -> None:
     source = f"{PROCEDURE} step 5; {APP_POLICY}#engineering-guardrails; {KNOWN_RANGE}"
     matches = None
     if procedure is not None and app is not None:
@@ -207,10 +250,23 @@ def guardrail_range(audit, procedure, app):
     audit.check(".github", "engineering guardrail reference", matches, source)
 
 
-def collect():
+def collect() -> list[Finding]:
     audit = Audit()
     audit.private()
-    contributions_by_repo = {}
+    contributions_by_repo: dict[str, str | None] = {}
+    canonical: bool | None = None
+    public = gh("api", f"orgs/{ORG}/repos?type=public&per_page=100")
+    public_coverage = None
+    if isinstance(public, list) and len(public) < 100:
+        public_coverage = all(repo.get("name") in REPOS for repo in public)
+    # A new public repository lacks documented check/board expectations until
+    # policy is updated; don't silently pass or guess its expected configuration.
+    audit.check(
+        ORG,
+        "documented public repository coverage",
+        True if public_coverage else None,
+        f"{POLICY}#working-across-machines; {POLICY}#rules (rule 7)",
+    )
     for repo, (ci, board) in REPOS.items():
         scope = f"repos/{ORG}/{repo}"
         meta = gh("api", scope)
@@ -248,10 +304,11 @@ def collect():
                 else f"https://github.com/{ORG}/{repo}/blob/main/.github/CODEOWNERS"
             ),
         )
-        contribution = contents(repo, "CONTRIBUTING.md")
+        contribution, absent = contribution_file(repo)
         contributions_by_repo[repo] = contribution
-        root = gh("api", f"{scope}/contents") if contribution is None else None
-        contributions(audit, repo, root, contribution)
+        if repo == ".github":
+            canonical = contribution_matches(repo, contribution, absent)
+        contributions(audit, repo, contribution, absent, canonical)
         labels = gh("api", f"{scope}/labels?per_page=100")
         observed = {
             label["name"]
@@ -262,7 +319,7 @@ def collect():
             repo,
             "coordination labels",
             None if labels is None or len(labels) == 100 else observed == LABELS,
-            f"{POLICY}#machines",
+            f"{POLICY}#machines; {POLICY}#rules (rule 5)",
         )
         audit.check(
             repo,
@@ -296,7 +353,7 @@ def collect():
     return audit.findings
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--summary", action="store_true", help="Only report aggregate counts")
     args = parser.parse_args()
