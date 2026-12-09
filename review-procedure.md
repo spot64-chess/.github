@@ -1,6 +1,6 @@
 # Review procedure
 
-Every pull request in every repository of the spot64-chess organisation is reviewed under this procedure. The review ends by setting the `spot64/review` commit status on the exact head commit it reviewed. Each repository's `main` ruleset requires that status, so nothing reaches `main` unreviewed. A pull request that touches a path in the repository's `.github/CODEOWNERS` also needs an approval from a listed owner other than its author. The merge rules are in [CONTRIBUTING.md rule 7](CONTRIBUTING.md#rules). In the commands below, `<repo>` is the pull request's repository, for example `spot64-chess/spot64` or `spot64-chess/website`.
+Every pull request in every repository of the spot64-chess organisation is reviewed under this procedure. The review ends by setting the `spot64/review` commit status on the exact head commit it reviewed. Until the repository's ruleset requires this status from the Spot64Bot app, the reviewer sets it by hand; after that, Spot64Bot sets it. A pull request that touches a path in the repository's `.github/CODEOWNERS` also needs an approval from a listed owner other than its author. The merge rules are in [CONTRIBUTING.md rule 7](CONTRIBUTING.md#rules). In the commands below, `<repo>` is the pull request's repository, for example `spot64-chess/spot64` or `spot64-chess/website`.
 
 A stacked pull request (its base is another open pull request's branch) is reviewed like any other. It merges only into `main`: after its parent merges, the author rebases it onto `main` with `git rebase --onto origin/main <parent's last head> <branch>`, force-pushes and retargets it ([CONTRIBUTING.md rule 7](CONTRIBUTING.md#rules)). The new head has no `spot64/review` status. Review it under step 9, usually as a pure rebase checked with `git range-diff`. Block the merge if its diff against `main` still shows the parent's changes.
 
@@ -15,6 +15,8 @@ Any machine can run the review, the author's own included, under these condition
 - **A fresh session.** The reviewer starts from the pull request number and this document. It has no access to the session, plan, notes or scratch files that produced the change, and it doesn't ask the authoring agent to explain the change. The code, the pull request body and the linked issues are its only inputs.
 - **A different model where one is available.** Record the authoring and reviewing models in the review.
 - **The reviewer never pushes to the pull request.** Fixes belong to the author.
+
+A Spot64Bot review run as a fresh session under this procedure counts as the independent review. Its comment names the reviewing model. Outside contributors get a comment-only review.
 
 Tom's reviews follow the same procedure.
 
@@ -40,7 +42,7 @@ Tom's reviews follow the same procedure.
    - Every "Checked and fine" item names the probe or command and its result. A review without probes doesn't count.
    - Say when a claim rests on documentation rather than a run.
    - Never mention a person or bot with `@` outside a code span.
-8. **Verdict.** Before posting, confirm the head hasn't moved (`gh pr view <N> --json headRefOid`). Post the comment with `gh pr comment <N> --body-file <file>`, which prints its URL, then set the status on the reviewed head:
+8. **Verdict.** Before posting, confirm the head hasn't moved (`gh pr view <N> --json headRefOid`). Post the comment with `gh pr comment <N> --body-file <file>`, which prints its URL. Until a repository's ruleset requires `spot64/review` from the Spot64Bot app, the reviewer sets it with:
 
    ```sh
    gh api repos/<repo>/statuses/<head-sha> \
@@ -49,10 +51,13 @@ Tom's reviews follow the same procedure.
      -f target_url=<review comment URL>
    ```
 
-   - No blocking findings: `success`. "Should fix" items don't block the merge. The author fixes them or answers them in the pull request before merging.
-   - Blocking findings: `failure`. A reviewer who is not the pull request's GitHub author also submits a "Request changes" review (`gh pr review <N> --request-changes --body "See <comment URL>"`). GitHub doesn't let an author request changes on their own pull request, so the failed status is what blocks it.
+   After that, Spot64Bot sets the status on the reviewed head, with the procedure commit and a link to its review comment.
+
+   - No blocking findings: `success`. "Should fix" items don't block the review, but Spot64Bot holds auto-merge on that head until a later passing review has no such items. The author fixes or answers them before a maintainer merges.
+   - Blocking findings: `failure`. A human reviewer who is not the pull request's GitHub author also submits a "Request changes" review. Spot64Bot records its blocking findings in the comment and the failed status.
+   - If Spot64Bot is down, a maintainer may merge with admin rights after a recorded review under this procedure, with a note on the pull request explaining the exception.
 9. **New commits.** A push changes the head commit, so it has no `spot64/review` status and can't merge until it's reviewed again.
-   - **Pure rebase:** if `git range-diff <old-base>..<reviewed-head> <new-base>..<new-head>` shows no change to the pull request's own commits and step 3 passes, post a short comment saying so and set `success` with the description `Rebase of reviewed <short-sha>`.
+   - **Pure rebase:** if `git range-diff <old-base>..<reviewed-head> <new-base>..<new-head>` shows no change to the pull request's own commits and step 3 passes, post a short comment saying so. Until the ruleset requires the status from Spot64Bot, the reviewer sets `success` with the description `Rebase of reviewed <short-sha>` using step 8. After binding, Spot64Bot runs a fresh review of the new head under this procedure and posts its own verdict and status on that head; it does not copy the earlier status.
    - **Otherwise:** review the new commits (`git diff <reviewed-head> <new-head>` when the old head is an ancestor) through the steps their changes touch, and check each earlier finding.
 10. **Clean up.** As soon as the review is posted and the status is set, remove the worktree (`git worktree remove --force ../<repo-name>-pr<N>`), its local `review/*` branch and the scratch files. A review worktree lives for one review only. For a re-review, create a new one from the new head. In `spot64`, install frontend dependencies only when `apps/spot64-web` changed; they add about 300 MB to a worktree. `spot64-coord gc --apply` removes any finished worktree that was missed, and the session-start hook runs it automatically.
 

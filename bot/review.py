@@ -1,0 +1,400 @@
+"""Pinned Git worktrees and fresh, bounded OMP sessions."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+from scripts.review_receipt import inspect_receipt, unique_object
+
+from .config import Config, scrubbed_env
+from .policy import Pull, object_dict, objects
+from .queue import Job
+
+PROMPTS = Path(__file__).parent / "prompts"
+SECTIONS = (
+    "blocking",
+    "should_fix",
+    "issues_unmet",
+    "suggestions",
+    "checked_fine",
+    "checks_run",
+    "limitations",
+)
+RATE_LIMIT = re.compile(r"\b429\b|rate.limit|quota exceeded|usage limit|resource_exhausted", re.I)
+
+
+class RateLimited(Exception):
+    pass
+
+
+class Cancelled(Exception):
+    pass
+
+
+class ReviewError(Exception):
+    pass
+
+
+def parse_verdict(output: str) -> dict[str, object]:
+    # Use only the final assistant message, never tool results or partial deltas.
+    text = ""
+    completed = False
+    for line in output.splitlines():
+        try:
+            event = object_dict(json.loads(line))
+        except (ValueError, TypeError):
+            continue
+        if event.get("type") == "message_end" and isinstance(event.get("message"), dict):
+            message = object_dict(event["message"])
+            if message.get("role") == "assistant":
+                text = "".join(
+                    str(item["text"])
+                    for item in objects(message.get("content", []))
+                    if item.get("type") == "text"
+                )
+                completed = False
+        if event.get("type") == "agent_end":
+            if event.get("error") or event.get("errorMessage"):
+                raise ReviewError("agent ended with an error")
+            completed = True
+    match = re.search(r"```json\s*\n(.*?)\n```\s*$", text, re.S)
+    if not completed or not match:
+        raise ReviewError("missing final assistant verdict")
+    try:
+        result = object_dict(json.loads(match[1], object_pairs_hook=unique_object))
+    except ValueError as error:
+        raise ReviewError("malformed verdict") from error
+    if set(result) != {"verdict", "receipt", *SECTIONS} or result["verdict"] not in (
+        "pass",
+        "blocking",
+    ):
+        raise ReviewError("wrong verdict shape")
+    for section in SECTIONS:
+        item = result[section]
+        if not isinstance(item, list) or not all(isinstance(s, str) and s.strip() for s in item):
+            raise ReviewError("invalid verdict section")
+    if (result["verdict"] == "blocking") != bool(result["blocking"]):
+        raise ReviewError("inconsistent blocking verdict")
+    if result["verdict"] == "pass" and result["issues_unmet"]:
+        raise ReviewError("pass conflicts with unmet issue")
+    if result["receipt"] is not None:
+        object_dict(result["receipt"])
+    return result
+
+
+def named_models(models: tuple[str, ...], author_text: str) -> tuple[str, ...]:
+    def normalize(text: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "-", text.casefold())
+
+    author = normalize(author_text)
+    return tuple(m for m in models if normalize(m.split("/")[-1]) in author)
+
+
+def model_order(models: tuple[str, ...], author_text: str) -> tuple[str, ...]:
+    used = named_models(models, author_text)
+    return tuple(sorted(models, key=lambda model: model in used))
+
+
+def invoke(
+    config: Config,
+    model: str,
+    work: Path,
+    prompt: str,
+    cancelled: Callable[[], bool],
+    *,
+    outside: bool,
+    fix: bool = False,
+) -> str:
+    if cancelled():
+        raise Cancelled
+    tools = "read,grep,glob,edit,write,bash" if fix else "read,grep,glob,bash"
+    args = [
+        config.omp,
+        "-p",
+        "--model",
+        model,
+        "--mode",
+        "json",
+        "--no-tools",
+        "--no-skills",
+        "--no-rules",
+        "--no-context-files",
+        "--no-session",
+        "--no-judge",
+        "--no-spotlight",
+        "--no-prewalk",
+        "--no-pty",
+        "--offline",
+        "--profile",
+        config.profile,
+        "--max-cost",
+        str(config.max_cost),
+        "--max-time",
+        str(config.timeout),
+    ]
+    if not outside:
+        args += ["--tools", tools, "--auto-approve"]
+    # Feed a file outside the worktree rather than putting untrusted text in argv.
+    with tempfile.TemporaryDirectory(dir=config.state) as temp:
+        file = Path(temp) / "request.md"
+        file.write_text(prompt)
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            proc = subprocess.Popen(
+                [*args, "@" + str(file)],
+                cwd=work,
+                env=scrubbed_env(config.agent_home),
+                stdout=out,
+                stderr=err,
+                start_new_session=True,
+            )
+            try:
+                deadline = time.monotonic() + config.timeout
+                while proc.poll() is None:
+                    if cancelled():
+                        raise Cancelled
+                    if time.monotonic() >= deadline or out.tell() > 20_000_000:
+                        raise ReviewError("session timeout/output limit")
+                    time.sleep(0.2)
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                        proc.wait()
+                else:
+                    # A successful agent exit must not leave its background
+                    # tool descendants in the service's process group.
+                    try:
+                        os.killpg(proc.pid, signal.SIGTERM)
+                    except ProcessLookupError:
+                        pass
+            out.seek(0)
+            err.seek(0)
+            raw_output = out.read(20_000_001)
+            if len(raw_output) > 20_000_000:
+                raise ReviewError("session output limit")
+            output = raw_output.decode(errors="replace")
+            errors = err.read(1_000_000).decode(errors="replace")
+            if proc.returncode:
+                if RATE_LIMIT.search(errors) or RATE_LIMIT.search(output):
+                    raise RateLimited
+                raise ReviewError("OMP returned nonzero")
+            if not fix:
+                try:
+                    parse_verdict(output)
+                except ReviewError:
+                    if RATE_LIMIT.search(errors) or RATE_LIMIT.search(output):
+                        raise RateLimited from None
+                    raise
+            return output
+
+
+class Worktrees:
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self.locks: dict[str, threading.Lock] = {
+            repo: threading.Lock() for repo in config.repositories
+        }
+
+    def git(self, cwd: Path, *args: str) -> str:
+        result = subprocess.run(
+            [
+                "git",
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-C",
+                str(cwd),
+                *args,
+            ],
+            env=scrubbed_env(self.config.agent_home),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            timeout=90,
+            check=True,
+            text=True,
+        )
+        return result.stdout
+
+    @contextmanager
+    def checkout(self, pr: Pull) -> Iterator[Path]:
+        name = pr.repo.split("/")[1]
+        mirror = self.config.state / "mirrors" / f"{name}.git"
+        work = self.config.state / "worktrees" / f"{name}-{pr.number}-{pr.head}"
+        with self.locks[pr.repo]:
+            mirror.mkdir(parents=True, exist_ok=True)
+            if not (mirror / "HEAD").exists():
+                self.git(mirror, "init", "--bare")
+            url = self.config.git_origin.rstrip("/") + "/" + pr.repo + ".git"
+            self.git(mirror, "fetch", "--no-tags", url, f"refs/pull/{pr.number}/head", pr.base_sha)
+            if self.git(mirror, "rev-parse", "FETCH_HEAD").strip() != pr.head:
+                raise Cancelled
+            work.parent.mkdir(parents=True, exist_ok=True)
+            if work.exists():
+                self.git(mirror, "worktree", "remove", "--force", str(work))
+            self.git(mirror, "worktree", "add", "--detach", str(work), pr.head)
+        try:
+            yield work
+        finally:
+            Path(str(work) + ".bundle").unlink(missing_ok=True)
+            with self.locks[pr.repo]:
+                self.git(mirror, "worktree", "remove", "--force", str(work))
+
+    def diff(self, pr: Pull, work: Path) -> str:
+        diff = self.git(
+            work, "diff", "--no-ext-diff", "--no-textconv", f"{pr.base_sha}...{pr.head}"
+        )
+        if len(diff) > 400_000:
+            raise ReviewError("diff exceeds review size limit")
+        return diff
+
+    def fix_commit(self, work: Path, pr: Pull) -> str | None:
+        if self.git(work, "rev-parse", "HEAD").strip() != pr.head:
+            raise ReviewError("fix agent committed unexpectedly")
+        if not self.git(work, "status", "--porcelain").strip():
+            return None
+        self.git(work, "add", "-A")
+        self.git(
+            work,
+            "-c",
+            "user.name=Spot64Bot",
+            "-c",
+            "user.email=spot64bot@users.noreply.github.com",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--signoff",
+            "-m",
+            "fix: address independent review",
+        )
+        commit = self.git(work, "rev-parse", "HEAD").strip()
+        bundle = Path(str(work) + ".bundle")
+        bundle.unlink(missing_ok=True)
+        self.git(work, "bundle", "create", str(bundle), f"{pr.head}..HEAD")
+        return commit
+
+
+def review_prompt(
+    pr: Pull, procedure: dict[str, object], diff: str, context: dict[str, object]
+) -> str:
+    return (
+        (PROMPTS / "review.md").read_text()
+        + "\n\n"
+        + json.dumps(
+            {
+                "repository": pr.repo,
+                "number": pr.number,
+                "head": pr.head,
+                "base": pr.base_sha,
+                "outside_comment_only": pr.outside,
+                "procedure": procedure,
+                "context": context,
+            },
+            ensure_ascii=False,
+        )
+        + "\n\n"
+        + diff
+    )
+
+
+def complete_receipt(job: Job, result: dict[str, object], linked: set[str]) -> object:
+    receipt = result["receipt"]
+    if receipt is None and not linked:
+        checks = result["checks_run"]
+        assert isinstance(checks, list)
+        commands = []
+        for index, check in enumerate(checks):
+            command, separator, outcome = str(check).partition(": ")
+            if separator and command.strip() and outcome.strip():
+                commands.append(
+                    {
+                        "id": f"check-{index + 1}",
+                        "command": command,
+                        "state": "observed",
+                        "result": outcome,
+                    }
+                )
+        receipt = {
+            "schema_version": 1,
+            "repository": job.repo,
+            "reviewed_head": job.head,
+            "verdict": result["verdict"],
+            "linked_issues": [],
+            "commands": commands,
+            "ci": [],
+            "artifacts": [],
+            "limitations": result["limitations"],
+        }
+    if receipt is None:
+        return None
+    inspection = inspect_receipt(receipt, repository=job.repo, head=job.head, linked_issues=linked)
+    return (
+        receipt
+        if inspection.complete and inspection.reported_verdict == result["verdict"]
+        else None
+    )
+
+
+def comment(
+    job: Job,
+    model: str,
+    author_model: str,
+    procedure: str,
+    result: dict[str, object],
+    linked: set[str],
+    outside: bool,
+) -> str:
+    parts = ["## Review under spot64-chess/.github review-procedure.md"]
+    for key, title in zip(
+        SECTIONS,
+        (
+            "Blocking",
+            "Should fix",
+            "Issues closed but not fully met",
+            "Suggestions",
+            "Checked and fine",
+            "Checks run",
+            "Limitations",
+        ),
+        strict=True,
+    ):
+        entries = result[key]
+        assert isinstance(entries, list)
+        # Never ping GitHub users/teams, regardless of what the model emits.
+        parts += [
+            f"### {title}",
+            "\n".join("- " + str(s).replace("@", "＠") for s in entries) or "None",
+        ]
+    parts += [
+        "---",
+        f"Spot64-Review: {procedure}",
+        f"Reviewed-head: {job.head}",
+        f"Verdict: {result['verdict']}",
+        f"Reviewer: Spot64Bot, {model}; author model: {author_model}; fresh session: yes",
+    ]
+    if outside:
+        parts.append("Comment-only outside-contributor review; no status or auto-merge.")
+    receipt = None if outside else complete_receipt(job, result, linked)
+    if receipt is not None:
+        parts += [
+            "### Review receipt",
+            "```json\n"
+            + json.dumps(receipt, ensure_ascii=True, indent=2).replace("@", "\\u0040")
+            + "\n```",
+        ]
+    else:
+        parts.append("No complete companion receipt was available.")
+    return "\n\n".join(parts)

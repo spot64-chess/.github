@@ -10,6 +10,7 @@
 /CONTRIBUTING.md                    @Mathews-Tom
 /review-procedure.md                @Mathews-Tom
 /scripts/                           @Mathews-Tom
+/bot/                               @Mathews-Tom
 /tests/                             @Mathews-Tom
 /pyproject.toml                     @Mathews-Tom
 /uv.lock                            @Mathews-Tom
