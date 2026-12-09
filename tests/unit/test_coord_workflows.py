@@ -8,6 +8,7 @@ GitHub CLI contract used by these workflows is simulated; unknown calls fail clo
 
 import importlib.util
 import json
+import shlex
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -341,6 +342,9 @@ class SyntheticGitHub:
     def run(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         # Do not delegate any command to the host (especially gh or git).
         if argv[0] == "git":
+            if argv[1:2] == ["-C"]:
+                assert argv[3:] == ["rev-parse", "--show-toplevel"]
+                return subprocess.CompletedProcess(argv, 0, str(SCRIPT.parents[1]), "")
             assert argv[1:2] == ["--no-optional-locks"]
             assert argv[4:] == ["remote", "get-url", "origin"]
             return subprocess.CompletedProcess(argv, 0, f"https://github.com/{WEB}.git\n", "")
@@ -353,7 +357,17 @@ class SyntheticGitHub:
 
 
 @pytest.fixture
-def workflow(monkeypatch: pytest.MonkeyPatch):
+def workflow(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    # Setup and session-start must never read or write the operator's real configuration.
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(tmp_path))
+    for key, subdir in (
+        ("CLAUDE_CONFIG_DIR", "claude"),
+        ("CODEX_HOME", "codex"),
+        ("PI_CODING_AGENT_DIR", "omp"),
+    ):
+        monkeypatch.setenv(key, str(tmp_path / subdir))
+    monkeypatch.setenv("SPOT64_COORD_REFRESHED", "1")
     spec = importlib.util.spec_from_file_location("coord_workflows", SCRIPT)
     assert spec is not None and spec.loader is not None
     coord = importlib.util.module_from_spec(spec)
@@ -372,6 +386,133 @@ def workflow(monkeypatch: pytest.MonkeyPatch):
         return coord.main(list(args))
 
     return github, command
+
+
+def test_agent_setup_and_shared_hooks(
+    workflow, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    github, command = workflow
+    assert command("mac", "claim", "website#3") == 0
+    assert command("linux-5090", "ask", "website#3", "mac", "Check preview") == 0
+    request = github.tickets[ISSUE].comments[-1]["html_url"]
+    configs = (tmp_path / "claude/settings.json", tmp_path / "codex/hooks.json")
+    existing = {
+        "hooks": {
+            "PreToolUse": [
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": "other-tool"}]}
+            ]
+        }
+    }
+    original = json.dumps(existing)
+    for config in configs:
+        config.parent.mkdir()
+        config.write_text(original, encoding="utf-8")
+    omp = tmp_path / "omp/hooks/pre"
+    omp.mkdir(parents=True)
+    unrelated = omp / "unrelated.js"
+    unrelated.write_text("export default function() {}", encoding="utf-8")
+    assert command("mac", "setup", "mac") == 0
+    capsys.readouterr()
+    installed = tmp_path / ".local/share/spot64/coord/spot64_coord.py"
+    assert installed.read_bytes() == SCRIPT.read_bytes()
+    extension = omp / "spot64-coord.js"
+    contents = extension.read_text(encoding="utf-8")
+    for config in configs:
+        setup = json.loads(config.read_text(encoding="utf-8"))
+        assert (
+            setup["hooks"]["PreToolUse"][0]["hooks"][0]
+            == (existing["hooks"]["PreToolUse"][0]["hooks"][0])
+        )
+        backup = config.with_name(config.name + ".bak-spot64coord")
+        assert backup.read_text(encoding="utf-8") == original
+        for event, action in (("SessionStart", "hook-session"), ("PreToolUse", "hook-pretool")):
+            hook = setup["hooks"][event][0]["hooks"][-1]
+            argv = shlex.split(hook["command"])
+            assert Path(argv[-2]) == installed and argv[-1] == action
+        # Both hook configurations use the same session-start protocol.
+        assert command("mac", "hook-session") == 0
+        context = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+        assert 'website#3 [In progress] "Link preview"' in context
+        assert "Waiting on this machine" in context and request in context
+    before = {file: file.stat().st_mtime_ns for file in (*configs, extension)}
+    assert command("mac", "install-hooks") == 0
+    assert all(file.stat().st_mtime_ns == stamp for file, stamp in before.items())
+    assert unrelated.read_text(encoding="utf-8") == "export default function() {}"
+    assert extension.read_text(encoding="utf-8") == contents
+    assert all(not list(file.parent.glob(file.name + ".bak-spot64coord-*")) for file in configs)
+    capsys.readouterr()
+    github.fail_once = (
+        "api",
+        "--paginate",
+        f"repos/{WEB}/issues/3/comments",
+        "--jq",
+        ".[] | {body, author_association, html_url, login: .user.login}",
+    )
+    # An error late in session-start must not turn a real request into "nothing pending".
+    assert command("mac", "hook-session") == 0
+    context = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+    assert "status unavailable" in context and "synthetic transient error" in context
+    assert "Waiting on this machine: nothing" not in context
+
+
+def test_setup_refuses_unrelated_omp_file(
+    workflow, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _, command = workflow
+    extension = tmp_path / "omp/hooks/pre/spot64-coord.js"
+    extension.parent.mkdir(parents=True)
+    original = "export default function userOwnedHook() {}"
+    extension.write_text(original, encoding="utf-8")
+    assert command("mac", "setup", "mac") == 2
+    assert "belongs to the user" in capsys.readouterr().out
+    assert extension.read_text(encoding="utf-8") == original
+
+
+def test_prepublication_hook_refuses_conflicts_and_partial_reads(
+    workflow, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    github, command = workflow
+    assert command("mac", "claim", "website#3") == 0
+    capsys.readouterr()
+    event_file = tmp_path / "event.json"
+    event_file.write_text(
+        json.dumps({"tool_input": {"command": "gh pr create --head fix/3-link-preview"}}),
+        encoding="utf-8",
+    )
+    event = str(event_file)
+    assert command("linux-5090", "hook-pretool", event) == 0
+    decision = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    assert "website#3 (Link preview) is claimed by mac" in decision["permissionDecisionReason"]
+    assert command("mac", "hook-pretool", event) == 0
+    assert not capsys.readouterr().out
+    github.fail_once = ("api", f"repos/{WEB}/issues/3")
+    assert command("mac", "hook-pretool", event) == 0
+    decision = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    assert "synthetic transient error" in decision["permissionDecisionReason"]
+    github.fail_once = ("api", f"repos/{WEB}/issues/3")
+    assert command("mac", "check", "fix/3-link-preview") == 2
+    assert "UNAVAILABLE" in capsys.readouterr().out
+    # A subsequent complete read may pass, but a failed PR lookup must not.
+    github.fail_once = (
+        "pr",
+        "list",
+        "-R",
+        WEB,
+        "--head",
+        "fix/3-link-preview",
+        "--state",
+        "open",
+        "--json",
+        "number",
+        "-q",
+        ".[0].number",
+    )
+    assert command("mac", "hook-pretool", event) == 0
+    decision = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    assert "synthetic transient error" in decision["permissionDecisionReason"]
 
 
 def test_claim_refusal_and_agreed_handover(workflow, capsys: pytest.CaptureFixture[str]) -> None:
