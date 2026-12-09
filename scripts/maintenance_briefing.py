@@ -41,6 +41,7 @@ Record = dict[str, Any]
 class Report:
     entries: dict[str, list[str]] = field(default_factory=lambda: {key: [] for key in SECTIONS})
     missing: list[str] = field(default_factory=list)
+    limitations: list[str] = field(default_factory=list)
 
     def add(self, section: str, text: str) -> None:
         self.entries[section].append(text)
@@ -58,6 +59,7 @@ class Report:
         for section, entries in other.entries.items():
             self.entries[section].extend(entries)
         self.missing.extend(other.missing)
+        self.limitations.extend(other.limitations)
 
 
 def api(path: str) -> Record:
@@ -103,19 +105,57 @@ def age(now: datetime, timestamp: str) -> timedelta:
     return now - lifecycle.timestamp(timestamp)
 
 
-def failure_kind(annotations: list[Record], conclusion: str) -> str:
+def failed_step_names(job: Record | None) -> list[str]:
+    if not job or job.get("conclusion") != "failure":
+        return []
+    return [row["name"] for row in job.get("steps", []) if row.get("conclusion") == "failure"]
+
+
+def source_step(name: str) -> bool:
+    # Test/build/check steps are evidence of a check failure; setup, cache,
+    # artifact and cleanup failures are not evidence of a source defect.
+    return not re.match(
+        r"(?:set up|setup|checkout|install|restore|download|upload|post|complete)\b"
+        r"|run (?:actions/|[\w-]+/[\w-]+@|install\b)",
+        name,
+        re.IGNORECASE,
+    ) and bool(
+        re.search(
+            r"\b(?:tests?|testing|lint(?:ing)?|pytest|ruff|mypy|static checks?|"
+            r"type[- ]?checks?|build|compile|compilation|playwright|tsc)\b",
+            name,
+            re.IGNORECASE,
+        )
+    )
+
+
+def failure_kind(annotations: list[Record], conclusion: str, job: Record | None = None) -> str:
     cause = lifecycle.cancellation_cause(annotations)
-    # A failure is not automatically a source-code defect. In particular, a
-    # cancelled job without explicit evidence is not an infrastructure failure.
-    source_failure = conclusion == "failure" and any(
+    # The runner-acquisition message is another explicit infrastructure signal.
+    if cause == "unknown" and any(
         row.get("annotation_level") == "failure"
-        and re.search(
-            r"\b(?:assertionerror|test[s]? failed|lint(?:ing)? failed|compilation failed|"
-            r"type check(?:ing)? failed|syntaxerror)\b",
+        and re.match(
+            r"The job was not acquired by Runner of type hosted even after multiple attempts\b",
             str(row.get("message", "")),
             re.IGNORECASE,
         )
         for row in annotations
+    ):
+        cause = "infrastructure"
+    # A generic exit-code annotation alone is not a source defect. The
+    # failing workflow step can identify the check, even when its logs are absent.
+    source_failure = conclusion == "failure" and (
+        any(source_step(name) for name in failed_step_names(job))
+        or any(
+            row.get("annotation_level") == "failure"
+            and re.search(
+                r"\b(?:assertionerror|test[s]? failed|lint(?:ing)? failed|compilation failed|"
+                r"type check(?:ing)? failed|syntaxerror)\b",
+                str(row.get("message", "")),
+                re.IGNORECASE,
+            )
+            for row in annotations
+        )
     )
     if source_failure and cause == "unknown":
         return "source/check failure"
@@ -124,13 +164,82 @@ def failure_kind(annotations: list[Record], conclusion: str) -> str:
     return cause if cause != "unknown" else "cause unknown"
 
 
+def check_annotations(report: Report, ref: coord.Ticket, check_id: int, link: str) -> list[Record]:
+    rows = report.fetch(
+        f"{link} annotations",
+        lambda: pages(f"repos/{ref.repo}/check-runs/{check_id}/annotations"),
+    )
+    return rows or []
+
+
+def check_job(report: Report, ref: coord.Ticket, check: Record, link: str) -> Record | None:
+    # A check run is not necessarily a GitHub Actions job. Follow only the
+    # exact same-repository Actions job URL and verify the returned binding.
+    match = re.fullmatch(
+        rf"https://github\.com/{re.escape(ref.repo)}/actions/runs/(\d+)/job/(\d+)",
+        check.get("html_url") or "",
+    )
+    if not match:
+        return None
+    job = report.fetch(
+        f"{link} job steps", lambda: api(f"repos/{ref.repo}/actions/jobs/{match[2]}")
+    )
+    if job is not None and (
+        lifecycle.check_run_id(job) != check["id"]
+        or job.get("id") != int(match[2])
+        or job.get("run_id") != int(match[1])
+    ):
+        report.missing.append(f"{link} job/check binding")
+        return None
+    return job
+
+
+def gate_cause(report: Report, ref: coord.Ticket, job: Record, link: str) -> str:
+    # Aggregate Gate reports a dependency's conclusion, not the root cause.
+    # Inspect the matching run attempt, never the latest attempt of a rerun.
+    jobs = report.fetch(
+        f"{link} gate dependencies",
+        lambda: pages(
+            f"repos/{ref.repo}/actions/runs/{job['run_id']}/attempts/{job['run_attempt']}/jobs",
+            "jobs",
+        ),
+    )
+    causes: set[str] = set()
+    for sibling in jobs or []:
+        if sibling.get("id") == job["id"] or sibling.get("conclusion") not in {
+            "failure",
+            "cancelled",
+            "timed_out",
+            "startup_failure",
+        }:
+            continue
+        check_id = lifecycle.check_run_id(sibling)
+        if check_id is None:
+            causes.add("cause unknown")
+            continue
+        target = same_repo_link(ref.repo, sibling.get("html_url"), link)
+        annotations = check_annotations(report, ref, check_id, target)
+        causes.add(failure_kind(annotations, sibling["conclusion"], sibling))
+    # Do not collapse mixed or unobserved causes into a source failure.
+    return causes.pop() if len(causes) == 1 else "cause unknown"
+
+
 def failed_check(report: Report, ref: coord.Ticket, check: Record, link: str) -> str:
     conclusion = str(check["conclusion"])
-    annotations = report.fetch(
-        f"{link} annotations",
-        lambda: pages(f"repos/{ref.repo}/check-runs/{check['id']}/annotations"),
-    )
-    return failure_kind(annotations or [], conclusion)
+    annotations = check_annotations(report, ref, check["id"], link)
+    cause = failure_kind(annotations, conclusion)
+    if cause != "cause unknown" or conclusion != "failure":
+        return cause
+    job = check_job(report, ref, check, link)
+    cause = failure_kind(annotations, conclusion, job)
+    if (
+        cause == "cause unknown"
+        and job is not None
+        and check["name"] == lifecycle.REQUIRED_CHECKS.get(ref.repo.split("/", 1)[1])
+        and "Require every selected job to pass" in failed_step_names(job)
+    ):
+        return gate_cause(report, ref, job, link)
+    return cause
 
 
 def current_reviews(reviews: list[Record]) -> list[Record]:
@@ -373,7 +482,7 @@ def collect(now: datetime, include_private: bool, inactive: timedelta) -> Report
     for finding in findings or []:
         if finding.scope == drift.PRIVATE_SCOPE:
             if include_private:
-                report.missing.append("private governance enforcement is unverified")
+                report.limitations.append("private governance enforcement is unverified")
             continue
         scope = finding.scope.split(":", 1)[0]
         if scope != coord.ORG and f"{coord.ORG}/{scope}" not in visible:
@@ -457,6 +566,10 @@ def render(
         )
         if not summary:
             lines.extend(f"  {entry}" for entry in sorted(report.missing))
+    if report.limitations:
+        lines.append(f"Known coverage limitations: {len(report.limitations)}")
+        if not summary:
+            lines.extend(f"  {entry}" for entry in sorted(report.limitations))
     return "\n".join(lines)
 
 

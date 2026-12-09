@@ -66,6 +66,18 @@ def check(number: int, name: str = "Gate", conclusion: str = "success") -> brief
     }
 
 
+def job(number: int, step: str, conclusion: str = "failure") -> briefing.Record:
+    return {
+        "id": number,
+        "run_id": 10,
+        "run_attempt": 2,
+        "check_run_url": f"https://api.github.com/repos/{REPO}/check-runs/{number}",
+        "html_url": check(number)["html_url"],
+        "conclusion": conclusion,
+        "steps": [{"name": step, "conclusion": conclusion}],
+    }
+
+
 def test_queue_claims_blockers_privacy_and_releases(monkeypatch: pytest.MonkeyPatch) -> None:
     rows = [
         ticket(1, pr=True),
@@ -146,6 +158,9 @@ def test_queue_claims_blockers_privacy_and_releases(monkeypatch: pytest.MonkeyPa
         raise AssertionError(path)
 
     def api(path: str) -> briefing.Record:
+        if "/actions/jobs/" in path:
+            assert path.endswith("/2")
+            return job(2, "Set up job")
         return {
             "1": pull(),
             "2": pull(head={"sha": "b" * 40}, mergeable_state="blocked"),
@@ -187,6 +202,7 @@ def test_queue_claims_blockers_privacy_and_releases(monkeypatch: pytest.MonkeyPa
         lambda: [
             drift.Finding("spot64", "board Machine", "unknown", url(5, "issues")),
             drift.Finding("spot64", "required checks", "drift", url(4, "issues")),
+            drift.Finding("example-private", "private finding", "drift", url(6, "issues", PRIVATE)),
         ],
     )
     report = briefing.collect(NOW, False, timedelta(days=7))
@@ -222,6 +238,10 @@ def test_queue_claims_blockers_privacy_and_releases(monkeypatch: pytest.MonkeyPa
     private_report = briefing.collect(NOW, True, timedelta(days=7))
     assert any(PRIVATE in row for row in private_report.entries["Issue dependencies"])
     assert any(PRIVATE in path for path in paths)
+    assert any(
+        "private finding" in row
+        for row in private_report.entries["Governance drift / stale evidence"]
+    )
 
 
 def test_readiness_requires_current_head_and_complete_reviews(
@@ -286,3 +306,155 @@ def test_state_inside_checkout_is_refused(tmp_path: Path) -> None:
     (tmp_path / ".git").touch()
     with pytest.raises(ValueError, match="outside"):
         briefing.local_state(tmp_path / "subdir" / "briefing.json")
+
+
+@pytest.mark.parametrize(
+    ("pr", "reviews", "reason", "missing"),
+    [
+        (
+            pull(),
+            [
+                {"state": "CHANGES_REQUESTED", "user": {"login": "owner"}},
+                {"state": "COMMENTED", "user": {"login": "owner"}},
+            ],
+            "changes requested",
+            False,
+        ),
+        (pull(draft=True), [], "draft or non-landing base", False),
+        (pull(mergeable=None, mergeable_state="unknown"), [], "merge state: unknown", True),
+    ],
+)
+def test_readiness_independent_blockers(
+    monkeypatch: pytest.MonkeyPatch,
+    pr: briefing.Record,
+    reviews: list[briefing.Record],
+    reason: str,
+    missing: bool,
+) -> None:
+    def pages(path: str, key: str | None = None) -> list[briefing.Record]:
+        if path.endswith("/reviews"):
+            return reviews
+        if "/statuses?" in path:
+            return [{"context": "spot64/review", "state": "success"}]
+        return [check(1)]
+
+    def unexpected_recheck(path: str) -> briefing.Record:
+        raise AssertionError(f"known blocker must prevent readiness: {path}")
+
+    monkeypatch.setattr(briefing, "pages", pages)
+    monkeypatch.setattr(briefing, "api", unexpected_recheck)
+    report = briefing.Report()
+    briefing.inspect_pr(report, coord.Ticket(REPO, "1"), pr)
+    assert not report.entries["Ready PRs"]
+    assert any(reason in row for rows in report.entries.values() for row in rows)
+    assert bool(report.missing) is missing
+
+
+def test_cross_repository_status_target_is_omitted(monkeypatch: pytest.MonkeyPatch) -> None:
+    def pages(path: str, key: str | None = None) -> list[briefing.Record]:
+        if path.endswith("/reviews"):
+            return []
+        if "/statuses?" in path:
+            return [
+                {
+                    "context": "spot64/review",
+                    "state": "failure",
+                    "target_url": url(6, "pull", PRIVATE),
+                }
+            ]
+        return [check(1)]
+
+    monkeypatch.setattr(briefing, "pages", pages)
+    report = briefing.Report()
+    briefing.inspect_pr(report, coord.Ticket(REPO, "1"), pull())
+    assert report.entries["Review blockers"] == [
+        f"{url(1)}: exact-head spot64/review failure; https://github.com/{REPO}/commit/{HEAD}/checks"
+    ]
+
+
+def test_future_timestamp_is_stale() -> None:
+    report = briefing.render(
+        briefing.Report(),
+        NOW,
+        NOW + timedelta(hours=1),
+        timedelta(days=1),
+        mode="session-start",
+        scope="public",
+        summary=True,
+    )
+    assert "last success: 2026-02-10T01:00:00+00:00 (stale)" in report
+
+
+def test_exact_attempt_source_failure_and_aggregate_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    gate = job(1, "Require every selected job to pass")
+    python_job = job(2, "Run Python tests")
+    web_job = job(3, "Build, lint, unit tests and Playwright")
+    siblings = [gate, python_job, web_job]
+    exit_code = {"annotation_level": "failure", "message": "Process completed with exit code 1."}
+    infra = {
+        "annotation_level": "failure",
+        "message": "The job was not started because of an infrastructure failure",
+    }
+
+    def pages(path: str, key: str | None = None) -> list[briefing.Record]:
+        if path.endswith("/actions/runs/10/attempts/2/jobs"):
+            assert key == "jobs"
+            return siblings
+        assert path.endswith("/annotations")
+        return [infra] if "/4/" in path else [exit_code]
+
+    def api(path: str) -> briefing.Record:
+        return {f"repos/{REPO}/actions/jobs/{row['id']}": row for row in siblings}[path]
+
+    monkeypatch.setattr(briefing, "pages", pages)
+    monkeypatch.setattr(briefing, "api", api)
+    ref = coord.Ticket(REPO, "1")
+    report = briefing.Report()
+    for number, name in [(1, "Gate"), (2, "Python tests (ubuntu)"), (3, "Web client")]:
+        failed = check(number, name, "failure")
+        assert (
+            briefing.failed_check(report, ref, failed, failed["html_url"]) == "source/check failure"
+        )
+    assert not report.missing
+    siblings.append(job(4, "Set up job", "cancelled"))
+    assert (
+        briefing.failed_check(report, ref, check(1, conclusion="failure"), url(1))
+        == "cause unknown"
+    )
+    assert (
+        briefing.failure_kind([exit_code], "failure", job(5, "Install test dependencies"))
+        == "cause unknown"
+    )
+    assert briefing.failure_kind([], "cancelled") == "cause unknown"
+    assert briefing.failure_kind([infra], "cancelled") == "infrastructure"
+    acquisition = {
+        "annotation_level": "failure",
+        "message": "The job was not acquired by Runner of type hosted even after multiple attempts",
+    }
+    assert briefing.failure_kind([acquisition], "cancelled") == "infrastructure"
+
+
+def test_private_expected_limit_does_not_prevent_success(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(briefing, "public_repositories", lambda: {REPO})
+    monkeypatch.setattr(coord, "repositories", lambda: (REPO, PRIVATE))
+    monkeypatch.setattr(briefing, "pages", lambda path, key=None: [])
+    monkeypatch.setattr(
+        drift,
+        "collect",
+        lambda: [
+            drift.Finding(
+                drift.PRIVATE_SCOPE, "enforcement and plan eligibility", "unknown", "policy"
+            ),
+        ],
+    )
+    path = tmp_path / "state.json"
+    assert briefing.main(["--state", str(path), "--include-private"]) == 0
+    private = capsys.readouterr().out
+    assert "Coverage: complete" in private
+    assert "private governance enforcement is unverified" in private
+    assert set(json.loads(path.read_text(encoding="utf-8"))) == {"authorised"}
+    assert briefing.main(["--state", str(path)]) == 0
+    assert "private governance enforcement" not in capsys.readouterr().out
+    assert set(json.loads(path.read_text(encoding="utf-8"))) == {"authorised", "public"}
