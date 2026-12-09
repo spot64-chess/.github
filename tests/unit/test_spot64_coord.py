@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import shutil
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -42,6 +43,17 @@ def test_ticket_in_branch(branch: str, ticket: str | None) -> None:
     [
         ("git push origin feat/397-engine-compat", True),
         ("git -C ../Spot64 push", True),
+        ('git -c "core.editor=vim" -C "../Other Checkout" push origin HEAD', True),
+        ("cd ../Other && git push", True),
+        ("echo 'irrelevant; git push'; git status", False),
+        ("git stash push", False),
+        ("git commit -m 'fix push hook'", False),
+        ("git push --dry-run origin HEAD", False),
+        ("git -C ../Spot64 push -n origin HEAD", False),
+        ("git push --dry-run; git push origin HEAD", True),
+        ("git push -o '--dry-run' origin HEAD", True),
+        ("git push -o 'a note about --dry-run' origin HEAD", True),
+        ("git push '--dry-run' origin HEAD", False),
         ("gh pr create --base epic/371 --fill", True),
         ("git pull --ff-only", False),
         ("gh pr view 397", False),
@@ -113,6 +125,126 @@ def test_merge_hooks_repoints_hooks_from_the_earlier_standalone_repo() -> None:
         '"python" "/new/spot64_coord.py" hook-session',
         '"python" "/new/spot64_coord.py" hook-pretool',
     ]
+
+
+def test_hook_merge_preserves_other_uses_of_coord(
+    tmp_path: Path,
+) -> None:
+    other = [
+        {"type": "command", "command": f'python "{tmp_path}/spot64_coord.py" status'},
+        {"type": "command", "command": f'python "{tmp_path}/another.py" hook-session'},
+    ]
+    settings: dict[str, Any] = {
+        "hooks": {"SessionStart": [{"matcher": "", "hooks": [hook.copy() for hook in other]}]}
+    }
+    coord.merge_hooks(settings, '"python" "/new/spot64_coord.py"')
+    hooks = settings["hooks"]["SessionStart"][0]["hooks"]
+    assert hooks[:2] == other
+    assert hooks[2]["command"] == '"python" "/new/spot64_coord.py" hook-session'
+
+
+def test_omp_config_dir_is_relative_to_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv("PI_CODING_AGENT_DIR", raising=False)
+    monkeypatch.setenv("PI_CONFIG_DIR", "custom-omp")
+    config_spec = importlib.util.spec_from_file_location("coord_custom_config", SCRIPT)
+    assert config_spec is not None and config_spec.loader is not None
+    module = importlib.util.module_from_spec(config_spec)
+    config_spec.loader.exec_module(module)
+    assert module.OMP_HOOK == tmp_path / "custom-omp/agent/hooks/pre/spot64-coord.js"
+
+
+@pytest.mark.parametrize(
+    "command",
+    ('cd "website checkout" && git push', 'git -c core.editor=vim -C "website checkout" push'),
+)
+def test_hook_checks_claim_in_selected_checkout(
+    command: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    worktree = tmp_path / "website checkout"
+    worktree.mkdir()
+    monkeypatch.setattr(
+        coord,
+        "checkout_repo",
+        lambda cwd: "spot64-chess/website" if Path(cwd) == worktree else None,
+    )
+    monkeypatch.setattr(coord, "current_branch", lambda cwd: "fix/3-preview")
+    monkeypatch.setattr(
+        coord, "conflicts", lambda branch, repo: [f"{repo} {branch} belongs to mac"]
+    )
+    event = tmp_path / "event.json"
+    event.write_text(
+        json.dumps({"cwd": str(tmp_path), "tool_input": {"command": command}}),
+        encoding="utf-8",
+    )
+    assert coord.cmd_hook_pretool(str(event)) == 0
+    decision = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    assert "website fix/3-preview belongs to mac" in decision["permissionDecisionReason"]
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node needed to exercise OMP adapter")
+def test_omp_adapter_filters_and_delivers_publication_decisions(tmp_path: Path) -> None:
+    extension = tmp_path / "extension.mjs"
+    extension.write_text(coord.omp_hook(tmp_path / "spot64_coord.py"), encoding="utf-8")
+    # Execute the generated module against OMP's event/exec interface, verifying
+    # that a large command is passed in an event file rather than one argv item.
+    driver = """
+import assert from "node:assert/strict";
+import {readFile, stat} from "node:fs/promises";
+import {pathToFileURL} from "node:url";
+const {default: install} = await import(pathToFileURL(process.argv[1]));
+const callbacks = {};
+let mode = "missing", calls = 0, eventPath;
+const command = "echo '" + "x".repeat(200000) + "'; git -C repo push origin HEAD";
+install({
+  on(name, fn) {callbacks[name] = fn;},
+  async exec(_python, args) {
+    ++calls;
+    eventPath = args[2];
+    const event = JSON.parse(await readFile(eventPath, "utf8"));
+    assert.equal(event.tool_input.command, command);
+    assert.equal(event.cwd, "fixture");
+    if (mode === "missing") throw new Error("Python unavailable");
+    if (mode === "failure") return {code: 1, stderr: "read failed", stdout: ""};
+    const decision = {permissionDecision: "deny", permissionDecisionReason: "conflict"};
+    return {code: 0, stdout: mode === "deny" ? JSON.stringify({hookSpecificOutput: decision}) : ""};
+  },
+});
+const call = command => callbacks.tool_call({toolName: "bash", input: {command}}, {cwd: "fixture"});
+for (const nonPublication of ["git stash push", "git commit -m 'fix push hook'",
+                             "git push --dry-run", "git -C repo push -n", "echo ordinary"]) {
+  assert.equal(await call(nonPublication), undefined);
+}
+assert.equal(calls, 0);
+const missing = await call(command);
+assert.equal(missing.block, true);
+assert.match(missing.reason, /Python unavailable/);
+assert.equal(calls, 1);
+await assert.rejects(stat(eventPath), {code: "ENOENT"});
+mode = "failure";
+const failure = await call(command);
+assert.equal(failure.block, true);
+assert.match(failure.reason, /read failed/);
+mode = "deny";
+assert.deepEqual(await call(command), {block: true, reason: "conflict"});
+mode = "allow";
+assert.equal(await call(command), undefined);
+await assert.rejects(stat(eventPath), {code: "ENOENT"});
+"""
+    subprocess.run(
+        ["node", "--input-type=module", "-e", driver, str(extension)],
+        check=True,
+        timeout=10,
+        capture_output=True,
+        text=True,
+    )
 
 
 @pytest.mark.parametrize(

@@ -469,12 +469,17 @@ def test_setup_refuses_unrelated_omp_file(
 
 
 def test_prepublication_hook_refuses_conflicts_and_partial_reads(
-    workflow, capsys: pytest.CaptureFixture[str]
+    workflow, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     github, command = workflow
     assert command("mac", "claim", "website#3") == 0
     capsys.readouterr()
-    event = json.dumps({"tool_input": {"command": "gh pr create --head fix/3-link-preview"}})
+    event_file = tmp_path / "event.json"
+    event_file.write_text(
+        json.dumps({"tool_input": {"command": "gh pr create --head fix/3-link-preview"}}),
+        encoding="utf-8",
+    )
+    event = str(event_file)
     assert command("linux-5090", "hook-pretool", event) == 0
     decision = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
     assert decision["permissionDecision"] == "deny"

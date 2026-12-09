@@ -28,6 +28,7 @@ checkout's organisation repository, or spot64. Every machine runs the same comma
 Claude Code and Codex use SessionStart and PreToolUse(Bash) hooks; OMP uses its
 native default-profile extension discovery. Restart Claude Code/OMP after setup;
 in Codex review and trust the new hooks via /hooks before they can run.
+For an installation predating these integrations, rerun setup from the updated checkout.
 For other clients, run status and gc --apply at session start and check before
 publication. These local checks complement, not replace, GitHub enforcement.
 
@@ -71,14 +72,25 @@ CODEX_HOOKS = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "ho
 OMP_HOOK = (
     Path(
         os.environ.get("PI_CODING_AGENT_DIR")
-        or Path(os.environ.get("PI_CONFIG_DIR") or Path.home() / ".omp") / "agent"
+        or Path.home() / (os.environ.get("PI_CONFIG_DIR") or ".omp") / "agent"
     )
     / "hooks"
     / "pre"
     / "spot64-coord.js"
 )
 _MACHINE_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-_PUSH = re.compile(r"\bgit\b.*\bpush\b|\bgh\s+pr\s+create\b")
+# Match literal shell command segments, respecting quoted separators. Keep these
+# regexes portable: the OMP prefilter uses the same patterns before spawning Python.
+_SHELL_SEGMENT = re.compile(r"""(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^;&|\n'"\\])+""")
+_SHELL_WORD = r"""(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s;&|'"\\])+"""
+_GIT_PUSH = re.compile(
+    rf"^\s*git\s+(?:(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env|--attr-source|"
+    rf"--super-prefix)(?:=|\s+){_SHELL_WORD}\s+|"
+    r"(?:--no-optional-locks|--bare|--no-pager|--paginate|--literal-pathspecs|"
+    r"--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|-p|-P)\s+)*push(?=\s|$)"
+)
+_GH_CREATE = re.compile(r"^\s*gh\s+pr\s+create(?=\s|$)")
+_DRY_RUN_FLAGS = frozenset(("--dry-run", "-n"))
 
 
 def gh(*args: str, check: bool = True, timeout: float | None = None) -> str:
@@ -150,8 +162,32 @@ def board_ticket(item: dict[str, Any]) -> Ticket:
     return Ticket(item["content"]["repository"].lower(), str(item["content"]["number"]))
 
 
+def git_dry_run(arguments: str) -> bool:
+    words = iter(re.findall(_SHELL_WORD, arguments))
+    for word in words:
+        word = word.strip("'\"")
+        if word == "--":
+            break
+        if word in ("-o", "--push-option"):
+            next(words, None)
+        elif word in _DRY_RUN_FLAGS:
+            return True
+    return False
+
+
+def publication_segment(command: str) -> str | None:
+    for match in _SHELL_SEGMENT.finditer(command):
+        segment = match.group()
+        if _GH_CREATE.match(segment):
+            return segment
+        push = _GIT_PUSH.match(segment)
+        if push and not git_dry_run(segment[push.end() :]):
+            return segment
+    return None
+
+
 def is_push_command(command: str) -> bool:
-    return bool(_PUSH.search(command))
+    return publication_segment(command) is not None
 
 
 def merge_hooks(settings: dict[str, Any], base: str) -> list[str]:
@@ -1206,11 +1242,16 @@ def cmd_hook_session() -> int:
     return 0
 
 
-def cmd_hook_pretool(payload: str | None = None) -> int:
-    # Claude/Codex supply stdin; the OMP adapter passes the same event as JSON.
-    event = json.loads(payload) if payload is not None else json.load(sys.stdin)
+def cmd_hook_pretool(event_file: str | None = None) -> int:
+    # Claude/Codex supply stdin; OMP passes an isolated event file to avoid argv limits.
+    event = (
+        json.loads(Path(event_file).read_text(encoding="utf-8"))
+        if event_file
+        else (json.load(sys.stdin))
+    )
     command = event.get("tool_input", {}).get("command", "")
-    if not is_push_command(command):
+    publication = publication_segment(command)
+    if publication is None:
         return 0
     cwd = event.get("tool_input", {}).get("workdir") or event.get("cwd") or os.getcwd()
     # Agents commonly select a worktree via a leading cd or git -C. Interpret
@@ -1218,9 +1259,14 @@ def cmd_hook_pretool(payload: str | None = None) -> int:
     cd = re.match(r'^\s*cd\s+(?:"([^"]+)"|\'([^\']+)\'|([^\s;&]+))\s*(?:&&|;)', command)
     if cd:
         cwd = os.path.join(cwd, next(v for v in cd.groups() if v))
-    match = re.search(r'git\s+-C\s+(?:"([^"]+)"|\'([^\']+)\'|(\S+))', command)
-    workdir = os.path.join(cwd, next(v for v in match.groups() if v)) if match else cwd
-    head = re.search(r"--head\s+(\S+)", command)
+    workdir = cwd
+    git_push = _GIT_PUSH.match(publication)
+    if git_push:
+        words = iter(re.findall(_SHELL_WORD, git_push.group(0)))
+        for word in words:
+            if word == "-C":
+                workdir = os.path.join(workdir, next(words).strip("'\""))
+    head = re.search(r"--head\s+(\S+)", publication)
     reason = ""
     try:
         repo = checkout_repo(workdir)
@@ -1264,6 +1310,33 @@ def omp_hook(installed: Path) -> str:
         + f"const python = {json.dumps(sys.executable)};\n"
         + (
             f"const script = {json.dumps(str(installed))};\n"
+            f"const segments = new RegExp({json.dumps(_SHELL_SEGMENT.pattern)}, 'g');\n"
+            f"const gitPush = new RegExp({json.dumps(_GIT_PUSH.pattern)});\n"
+            f"const ghCreate = new RegExp({json.dumps(_GH_CREATE.pattern)});\n"
+            f"const shellWord = new RegExp({json.dumps(_SHELL_WORD)}, 'g');\n"
+            f"const dryRunFlags = new Set({json.dumps(sorted(_DRY_RUN_FLAGS))});\n"
+            """import {mkdtemp, writeFile, rm} from "node:fs/promises";
+import {tmpdir} from "node:os";
+import {join} from "node:path";
+function isDryRun(args) {
+  const words = args.match(shellWord) || [];
+  for (let i = 0; i < words.length; i++) {
+    const word = words[i].replace(/^['"]|['"]$/g, "");
+    if (word === "--") break;
+    if (word === "-o" || word === "--push-option") i++;
+    else if (dryRunFlags.has(word)) return true;
+  }
+  return false;
+}
+function isPublication(command) {
+  for (const segment of command.match(segments) || []) {
+    if (ghCreate.test(segment)) return true;
+    const push = gitPush.exec(segment);
+    if (push && !isDryRun(segment.slice(push[0].length))) return true;
+  }
+  return false;
+}
+"""
             """export default function (pi) {
   pi.on("session_start", async (_event, ctx) => {
     let text;
@@ -1279,10 +1352,15 @@ def omp_hook(installed: Path) -> str:
                    {triggerTurn: false});
   });
   pi.on("tool_call", async (event, ctx) => {
-    if (event.toolName !== "bash") return;
+    if (event.toolName !== "bash" || typeof event.input.command !== "string"
+        || !isPublication(event.input.command)) return;
+    let directory;
     try {
-      const payload = JSON.stringify({cwd: ctx.cwd, tool_input: event.input});
-      const result = await pi.exec(python, [script, "hook-pretool", payload],
+      directory = await mkdtemp(join(tmpdir(), "spot64-coord-"));
+      const file = join(directory, "event.json");
+      await writeFile(file, JSON.stringify({cwd: ctx.cwd, tool_input: event.input}),
+                      {mode: 0o600});
+      const result = await pi.exec(python, [script, "hook-pretool", file],
                                    {cwd: ctx.cwd, timeout: 30000});
       if (result.code !== 0) throw new Error(result.stderr);
       if (!result.stdout.trim()) return;
@@ -1291,6 +1369,8 @@ def omp_hook(installed: Path) -> str:
         return {block: true, reason: decision.permissionDecisionReason};
     } catch (err) {
       return {block: true, reason: "spot64-coord: pre-publication check failed (" + err + ")"};
+    } finally {
+      if (directory) await rm(directory, {recursive: true, force: true});
     }
   });
 }
