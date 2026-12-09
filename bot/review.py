@@ -526,20 +526,14 @@ def build_receipt(
     return receipt, problems + inspection.problems
 
 
-# A code span as CommonMark reads it: an unescaped run of backticks closed by a
-# run of exactly the same length.
-CODE_SPAN = re.compile(r"(?<![`\\])(`+)(?!`)(.+?)(?<!`)\1(?!`)")
+def item_text(text: str) -> str:
+    """One review item as safe Markdown.
 
-
-def outside_code(text: str) -> str:
-    """Escape HTML outside code spans, so model text can't open or close the
-    comment's collapsed sections. Code spans render literally and stay as written."""
-    out, pos = [], 0
-    for span in CODE_SPAN.finditer(text):
-        out += [text[pos : span.start()].replace("&", "&amp;").replace("<", "&lt;"), span[0]]
-        pos = span.end()
-    out.append(text[pos:].replace("&", "&amp;").replace("<", "&lt;"))
-    return "".join(out)
+    "@" becomes "＠" so no user or team is pinged, "<" becomes "＜" so no item can
+    open or close the comment's collapsed sections, and line breaks become spaces
+    so no item can start a code block. Inside and outside code spans alike.
+    """
+    return " ".join(text.split()).replace("@", "＠").replace("<", "＜")
 
 
 def comment(
@@ -554,8 +548,7 @@ def comment(
     def items(key: str) -> list[str]:
         entries = result[key]
         assert isinstance(entries, list)
-        # Never ping GitHub users/teams, regardless of what the model emits.
-        return ["- " + outside_code(str(s).replace("@", "＠")) for s in entries]
+        return ["- " + item_text(str(s)) for s in entries]
 
     def collapsed(title: str, body: str) -> list[str]:
         return [f"<details><summary>{title}</summary>", body, "</details>"]

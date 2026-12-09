@@ -40,8 +40,8 @@ from bot.review import (
     build_receipt,
     comment,
     invoke,
+    item_text,
     model_order,
-    outside_code,
     parse_verdict,
 )
 from bot.service import Worker, webhook_handler, webhook_valid
@@ -1969,10 +1969,16 @@ def test_review_comment_keeps_findings_open_and_collapses_the_rest(verdict: str)
     assert f"| {blocking} | 1 | 1 | 2 |" in body
     assert ("### Blocking" in body) == (verdict == "blocking")
     assert "### Should fix" in body and "### Issues closed but not fully met" in body
-    assert "closes early &lt;/details> &lt;b> &amp; `list<int> && 2>&1`" in body
+    assert "closes early ＜/details> ＜b> & `list＜int> && 2>&1`" in body
     assert "</details> <b>" not in body
-    for crafted in ("`` </details> <details> `", "\\` </details> `"):
-        assert "<" not in outside_code(crafted)
+    for crafted in (
+        "`` </details> <details> `",
+        "\\` </details> `",
+        "\\\\`a`<details><summary>x</summary>`b`",
+        "x\n\n~~~\n</details>",
+    ):
+        safe = item_text(crafted)
+        assert "<" not in safe and "\n" not in safe
     assert body.count("<details>") == body.count("</details>")
     assert "Read-only outside-contributor review" in body
     for title in ("Suggestions (2)", "Checked and fine (1)", "Checks run (1)", "Audit record"):
