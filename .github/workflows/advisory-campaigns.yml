@@ -1,0 +1,84 @@
+name: Advisory campaigns
+
+on:
+  schedule:
+    - cron: '38 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: advisory-campaigns
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    # Do not run other branches or fork/PR-controlled code. The report job is advisory,
+    # not a merge gate. Only public campaign IDs are accepted by the collector.
+    if: github.repository == 'spot64-chess/.github' && github.ref == 'refs/heads/main'
+    name: ${{ matrix.campaign }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        campaign: [ci-reliability, architecture-ui, deployed-docs, release-links]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: matrix.campaign != 'deployed-docs'
+        with:
+          repository: spot64-chess/spot64
+          ref: main
+          path: spot64
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        if: matrix.campaign == 'deployed-docs' || matrix.campaign == 'release-links'
+        with:
+          repository: spot64-chess/website
+          ref: main
+          path: website
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          enable-cache: false
+      - name: Prepare architecture report
+        if: matrix.campaign == 'architecture-ui'
+        working-directory: spot64
+        run: uv sync --frozen --group dev
+      - name: Build local documentation for release-link validation
+        if: matrix.campaign == 'release-links'
+        working-directory: website
+        run: uv run --no-project --with markdown==3.11.3 python scripts/build_docs.py --source ../spot64
+      - name: Collect public evidence
+        id: evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CAMPAIGN: ${{ matrix.campaign }}
+        run: |
+          result=0
+          python -m scripts.advisory_campaigns collect-public "$CAMPAIGN" \
+            --checkout-root "$GITHUB_WORKSPACE" --output "$RUNNER_TEMP/advice.md" || result=$?
+          echo "result=$result" >> "$GITHUB_OUTPUT"
+          if [ "$result" != 2 ]; then exit "$result"; fi
+      - name: Report public summary
+        if: always() && steps.evidence.outputs.result != ''
+        run: cat "$RUNNER_TEMP/advice.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7, same pin as spot64 CI
+        if: always() && steps.evidence.outputs.result != ''
+        with:
+          name: advisory-${{ matrix.campaign }}
+          path: ${{ runner.temp }}/advice.md
+          retention-days: 30
+          if-no-files-found: error
+      - name: Record partial coverage
+        if: always() && steps.evidence.outputs.result == '2'
+        run: echo 'Advisory collection completed with partial evidence; see the summary.'
