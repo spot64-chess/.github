@@ -387,6 +387,8 @@ class CleanGitHub(FakeGitHub):
     [
         ("clean", HEAD, True),
         ("unknown,unknown,clean", HEAD, True),
+        ("has_hooks", HEAD, True),
+        ("unstable", HEAD, False),
         ("unknown", HEAD, False),
         ("blocked", HEAD, False),
         ("clean", OLD, False),
@@ -403,7 +405,8 @@ def test_enable_merges_directly_only_when_clean_at_the_same_head(
     if merged:
         proxy.execute(rpc("enable"))
         assert gh.writes[-1] == merge
-        assert [r["operation"] for r in proxy.audit.tail()[:2]] == ["enable", "merge"]
+        rows = [(r["operation"], r["outcome"]) for r in proxy.audit.tail()[:3]]
+        assert rows == [("enable", "success"), ("merge", "success"), ("merge", "attempt")]
     else:
         with pytest.raises(ValueError, match="GraphQL"):
             proxy.execute(rpc("enable"))
@@ -413,6 +416,23 @@ def test_enable_merges_directly_only_when_clean_at_the_same_head(
     with pytest.raises(PermissionError):
         proxy.execute(rpc("enable"))
     assert len(gh.writes) == before
+
+
+class RefusedMergeGitHub(CleanGitHub):
+    def request(self, method: str, path: str, data: object = None, *, token: str = "") -> object:
+        if method == "PUT":
+            raise ValueError("409 head moved")
+        return super().request(method, path, data, token=token)
+
+
+@pytest.mark.usefixtures("no_sleep")
+def test_refused_direct_merge_is_audited(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    proxy = Proxy(cfg, RefusedMergeGitHub(cfg, raw(), "clean", HEAD), Audit(tmp_path / "audit"))
+    with pytest.raises(ValueError, match="409"):
+        proxy.execute(rpc("enable"))
+    rows = [(r["operation"], r["outcome"]) for r in proxy.audit.tail()[:3]]
+    assert rows == [("enable", "failure"), ("merge", "failure"), ("merge", "attempt")]
 
 
 @pytest.mark.parametrize("fork,association", [(True, "OWNER"), (False, "CONTRIBUTOR")])
