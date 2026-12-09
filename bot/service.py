@@ -7,6 +7,7 @@ import hmac
 import json
 import re
 import signal
+import sqlite3
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,7 +22,6 @@ from .queue import Job, Queue
 from .review import (
     PROMPTS,
     Cancelled,
-    CleanupError,
     RateLimited,
     ReviewError,
     Worktrees,
@@ -65,7 +65,8 @@ class Worker:
         return self.client.call(op, job.repo, job.number, job.head, **args)
 
     def policy(self, job: Job, *, request_owners: bool = False) -> None:
-        if job.repo not in self.config.bound:
+        bound = job.repo in self.config.bound
+        if not bound and not request_owners:
             self.queue.decision(job, ("bot status not yet bound",))
             return
         current = self.pull(job)
@@ -74,7 +75,7 @@ class Worker:
             return
         if current.outside or not current.open or current.draft:
             self.queue.decision(job, ("outside, closed or draft",))
-            if current.auto_merge:
+            if bound and current.auto_merge:
                 self.call(job, "disable")
             return
         obs = object_dict(self.call(job, "observations"))
@@ -93,22 +94,29 @@ class Worker:
             changes_requested=obs["changes_requested"] is not False,
             should_fix_pending=obs.get("should_fix_pending") is True,
         )
-        self.queue.decision(job, result.reasons)
-        if result.enable:
-            self.call(job, "enable")
-        else:
-            if current.auto_merge:
+        self.queue.decision(job, result.reasons if bound else ("bot status not yet bound",))
+        if bound:
+            if result.enable:
+                self.call(job, "enable")
+            elif current.auto_merge:
                 self.call(job, "disable")
-            if request_owners and obs["owned"] and self.queue.owners_once(job):
-                self.call(
-                    job,
-                    "comment",
-                    body="CODEOWNERS paths are touched at "
-                    + job.head
-                    + ". See the review evidence above. Owner approval is required; "
-                    "automated merge is disabled.",
-                )
-                self.call(job, "owners")
+        if request_owners and obs["owned"] and self.queue.owners_once(job):
+            self.call(
+                job,
+                "comment",
+                body="CODEOWNERS paths are touched at "
+                + job.head
+                + ". See the review evidence above. Owner approval is required; "
+                "the bot will not auto-merge this pull request.",
+            )
+            self.call(job, "owners")
+
+    def cleanup_error(self, job: Job, reason: str) -> None:
+        log("cleanup_error", job=job.id, reason=reason)
+        try:
+            self.queue.record_cleanup_error(job, reason)
+        except sqlite3.Error as exc:
+            log("cleanup_error_record_failed", job=job.id, reason=type(exc).__name__)
 
     def require_current(self, job: Job) -> Pull:
         if self.cancelled(job):
@@ -150,7 +158,7 @@ class Worker:
             linked.add(url)
             issues.append(self.client.call("issue", repo, number))
         obs = object_dict(self.call(job, "observations"))
-        with self.worktrees.checkout(pr) as work:
+        with self.worktrees.checkout(pr, lambda reason: self.cleanup_error(job, reason)) as work:
             diff = self.worktrees.diff(pr, work)
             context: dict[str, object] = {
                 "pr": raw,
@@ -260,9 +268,6 @@ class Worker:
             self.queue.finish(job, "done")
         except Cancelled:
             self.queue.finish(job, "queued" if self.stop.is_set() else "cancelled")
-        except CleanupError as exc:
-            self.queue.finish(job, "error", f"cleanup: {exc}")
-            log("cleanup_error", job=job.id, reason=str(exc))
         except PublishedReviewError as exc:
             self.queue.finish(job, "error", f"post-review: {exc}")
             log("post_review_error", job=job.id, reason=str(exc))

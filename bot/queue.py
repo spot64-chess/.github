@@ -77,6 +77,9 @@ class Queue:
                     job_id INTEGER, attempt INTEGER, model TEXT, phase TEXT,
                     stdout_path TEXT, stderr_path TEXT, receipt_problems TEXT NOT NULL DEFAULT '[]',
                     PRIMARY KEY(job_id,attempt,model,phase));
+                CREATE TABLE IF NOT EXISTS cleanup_errors(
+                    id INTEGER PRIMARY KEY, job_id INTEGER, attempt INTEGER,
+                    detail TEXT, created REAL);
             """)
 
     @contextmanager
@@ -265,6 +268,13 @@ class Queue:
                 (job.repo, job.number, job.head, json.dumps(reasons), time.time()),
             )
 
+    def record_cleanup_error(self, job: Job, detail: str) -> None:
+        with self.connect() as db:
+            db.execute(
+                "INSERT INTO cleanup_errors(job_id,attempt,detail,created) VALUES(?,?,?,?)",
+                (job.id, job.attempts, detail, time.time()),
+            )
+
     def status(self) -> dict[str, object]:
         with self.connect() as db:
             return {
@@ -280,6 +290,10 @@ class Queue:
                     for row in db.execute(
                         "SELECT * FROM jobs WHERE state='error' ORDER BY id DESC LIMIT 20"
                     )
+                ],
+                "cleanup_errors": [
+                    dict(row)
+                    for row in db.execute("SELECT * FROM cleanup_errors ORDER BY id DESC LIMIT 20")
                 ],
                 "transcripts": [
                     {**dict(row), "receipt_problems": json.loads(row["receipt_problems"])}

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import signal
@@ -50,10 +51,6 @@ class Cancelled(Exception):
 
 
 class ReviewError(Exception):
-    pass
-
-
-class CleanupError(Exception):
     pass
 
 
@@ -299,11 +296,31 @@ class Worktrees:
         return result.stdout
 
     @contextmanager
-    def checkout(self, pr: Pull) -> Iterator[Path]:
+    def checkout(
+        self, pr: Pull, cleanup_error: Callable[[str], None] | None = None
+    ) -> Iterator[Path]:
+        report = cleanup_error or logging.getLogger(__name__).warning
         with self.review_lock:
-            yield from self._checkout(pr)
+            yield from self._checkout(pr, report)
 
-    def _checkout(self, pr: Pull) -> Iterator[Path]:
+    def _remove_job(
+        self, mirror: Path, job_dir: Path, group: int | None, report: Callable[[str], None]
+    ) -> None:
+        work = job_dir / "checkout"
+        try:
+            self.gitdirs.pop(work, None)
+            if group is not None and work.exists():
+                remove_checkout(self.config, work)
+            registered = self.git(mirror, "worktree", "list", "--porcelain", "-z").split("\0")
+            if f"worktree {work}" in registered:
+                self.git(mirror, "worktree", "remove", "--force", str(work))
+            elif work.exists():
+                work.rmdir()
+            job_dir.rmdir()
+        except Exception as exc:
+            report(f"{work}: {type(exc).__name__}")
+
+    def _checkout(self, pr: Pull, report: Callable[[str], None]) -> Iterator[Path]:
         name = pr.repo.split("/")[1]
         root = self.config.work_root
         group = None
@@ -314,11 +331,6 @@ class Worktrees:
         mirror = root / "mirrors" / f"{name}.git"
         work_parent = root / "worktrees"
         work_parent.mkdir(parents=True, exist_ok=True)
-        job_dir = Path(tempfile.mkdtemp(prefix=f"{name}-{pr.number}-{pr.head}-", dir=work_parent))
-        if group is not None:
-            os.chown(job_dir, -1, group)
-            job_dir.chmod(0o2750)
-        work = job_dir / "checkout"
         bundle = work_parent / f"{name}-{pr.number}-{pr.head}.bundle"
         with self.locks[pr.repo]:
             mirror.mkdir(parents=True, exist_ok=True)
@@ -330,30 +342,41 @@ class Worktrees:
             self.git(mirror, "fetch", "--no-tags", url, f"refs/pull/{pr.number}/head", pr.base_sha)
             if self.git(mirror, "rev-parse", "FETCH_HEAD").strip() != pr.head:
                 raise Cancelled
+            # Retrying cleanup is safe only while this UID has no active job.
             if group is not None:
                 terminate_reviewer(self.config)
+            prefix = re.compile(rf"{re.escape(name)}-[1-9][0-9]*-[a-f0-9]{{40}}-[a-z0-9_]+")
+            for old in work_parent.iterdir():
+                if prefix.fullmatch(old.name) and old.is_dir() and not old.is_symlink():
+                    self._remove_job(mirror, old, group, report)
             bundle.unlink(missing_ok=True)
-            self.git(mirror, "worktree", "add", "--detach", str(work), pr.head)
-            # Resolve this while the worktree is still controller-owned. Subsequent
-            # Git commands ignore any .git pointer the unprivileged agent changes.
-            self.gitdirs[work] = Path(self.git(work, "rev-parse", "--absolute-git-dir").strip())
-            if group is not None:
-                share_worktree(work, group)
+            # Allocate only after the fetched head is confirmed; cancelled fetches
+            # must not leave empty job directories.
+            job_dir = Path(
+                tempfile.mkdtemp(prefix=f"{name}-{pr.number}-{pr.head}-", dir=work_parent)
+            )
+        work = job_dir / "checkout"
         try:
+            if group is not None:
+                os.chown(job_dir, -1, group)
+                job_dir.chmod(0o2750)
+            with self.locks[pr.repo]:
+                self.git(mirror, "worktree", "add", "--detach", str(work), pr.head)
+                self.gitdirs[work] = Path(self.git(work, "rev-parse", "--absolute-git-dir").strip())
+                if group is not None:
+                    share_worktree(work, group)
             yield work
         finally:
+            self.gitdirs.pop(work, None)
             try:
                 bundle.unlink(missing_ok=True)
                 if group is not None:
                     terminate_reviewer(self.config)
-                    remove_checkout(self.config, work)
-                with self.locks[pr.repo]:
-                    self.gitdirs.pop(work, None)
-                    self.git(mirror, "worktree", "remove", "--force", str(work))
-                job_dir.rmdir()
             except Exception as exc:
-                self.gitdirs.pop(work, None)
-                raise CleanupError(f"{work}: {type(exc).__name__}") from exc
+                report(f"{work}: {type(exc).__name__}")
+            else:
+                with self.locks[pr.repo]:
+                    self._remove_job(mirror, job_dir, group, report)
 
     def diff(self, pr: Pull, work: Path) -> str:
         diff = self.git(

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
@@ -31,6 +32,7 @@ from bot.policy import Pull, codeowners, decide
 from bot.proxy import Audit, Proxy, signature
 from bot.queue import Job, Queue, route
 from bot.review import (
+    Cancelled,
     RateLimited,
     ReviewError,
     Worktrees,
@@ -1000,13 +1002,32 @@ def test_controller_git_ignores_reviewer_attributes_and_pointer(tmp_path: Path) 
         pointer.write_text(original)
 
 
-def test_cleanup_failure_preserves_posted_status_and_allows_new_checkout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("outcome", ["pass", "error", "rate", "cancel"])
+def test_cleanup_failure_preserves_review_outcome_and_retries_leftover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
     monkeypatch.setattr("bot.review.agent_command", lambda cfg, args: args)
     base, head = local_fixture(tmp_path)
     exe = tmp_path / "omp"
-    exe.write_text("#!/usr/bin/env python3\nprint(" + repr(verdict()) + ")\n")
+    body = {
+        "pass": "print(" + repr(verdict()) + ")",
+        "error": "sys.exit(1)",
+        "rate": 'print("429 quota exceeded", file=sys.stderr); sys.exit(1)',
+        "cancel": "",
+    }[outcome]
+    exe.write_text(
+        "#!/usr/bin/env python3\nimport sys\nfrom pathlib import Path\n"
+        "Path('private').mkdir(mode=0o700, exist_ok=True)\n"
+        "Path('private/output').write_text('fixture')\n" + body + "\n"
+    )
+    if outcome == "cancel":
+
+        def cancel(cfg: Config, model: str, work: Path, *args: object, **kwargs: object) -> str:
+            (work / "private").mkdir(mode=0o700)
+            (work / "private/output").write_text("fixture")
+            raise Cancelled
+
+        monkeypatch.setattr("bot.service.invoke", cancel)
     exe.chmod(0o700)
     cfg = replace(config(tmp_path), omp=str(exe))
     item = raw(head)
@@ -1029,11 +1050,28 @@ def test_cleanup_failure_preserves_posted_status_and_allows_new_checkout(
     monkeypatch.setattr(worker.worktrees, "git", git)
     worker.run_job(job)
     statuses = [data for path, data in gh.writes if "/statuses/" in path]
-    assert len(statuses) == 1 and isinstance(statuses[0], dict)
-    assert statuses[0]["state"] == "success"
-    assert failed and queue.status()["failures"]
+    state, expected_status, reason = {
+        "pass": ("done", "success", ""),
+        "error": ("error", "error", "OMP returned nonzero"),
+        "rate": ("queued", None, "provider rate limited"),
+        "cancel": ("cancelled", None, ""),
+    }[outcome]
+    report = queue.status()
+    runs = report["last_runs"]
+    assert isinstance(runs, list) and runs[0]["state"] == state and runs[0]["detail"] == reason
+    if expected_status is None:
+        assert not statuses
+    else:
+        assert len(statuses) == 1 and isinstance(statuses[0], dict)
+        assert statuses[0]["state"] == expected_status
+        if outcome == "error":
+            assert statuses[0]["description"] == reason
+    errors = report["cleanup_errors"]
+    assert isinstance(errors, list) and len(errors) == 1 and errors[0]["job_id"] == job.id
+    assert "OSError" in errors[0]["detail"]
+    assert failed and (Path(failed[0]) / "private/output").is_file()
     with worker.worktrees.checkout(Pull.from_api(REPO, item)) as work:
-        assert str(work) != failed[0]
+        assert str(work) != failed[0] and not Path(failed[0]).parent.exists()
 
 
 def test_outside_receipt_cannot_claim_executable_checks() -> None:
@@ -1182,6 +1220,9 @@ def test_binding_config_defaults_false_and_only_enables_named_repository(tmp_pat
     path.write_text(source.replace("bound = false", 'bound = "true"', 1))
     with pytest.raises(ValueError, match="boolean bound"):
         Config.load(path)
+    path.write_text(source + '\n[binding."spot64-chess/unlisted"]\nbound = true\n')
+    with pytest.raises(ValueError, match="allowlisted repository"):
+        Config.load(path)
 
 
 def test_cleanup_commands_wait_for_empty_uid_and_remove_only_own_job_contents(
@@ -1213,3 +1254,112 @@ def test_cleanup_commands_wait_for_empty_uid_and_remove_only_own_job_contents(
     assert len(calls) == 3 and not work.exists()
     assert all(call[:6] == ["/usr/bin/sudo", "-n", "-H", "-u", "_fixture", "--"] for call in calls)
     assert calls[0][6:] == calls[1][6:] == ["/usr/bin/pkill", "-KILL", "-u", "_fixture"]
+
+
+def test_terminate_reviewer_rejects_sudo_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = config(tmp_path)
+    monkeypatch.setattr("bot.isolation.reviewer_command", lambda cfg, args: args)
+    monkeypatch.setattr(
+        "bot.isolation.subprocess.run",
+        lambda *args, **kwargs: subprocess.CompletedProcess(
+            args, 1, b"", b"a password is required"
+        ),
+    )
+    with pytest.raises(RuntimeError, match="process cleanup failed"):
+        terminate_reviewer(cfg)
+
+
+def test_invoke_stops_account_before_and_after_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "shared"
+    root.mkdir()
+    work = tmp_path / "fixture"
+    work.mkdir()
+    marker = work / "agent-ran"
+    exe = tmp_path / "fake-omp"
+    exe.write_text(
+        "#!/usr/bin/env python3\nfrom pathlib import Path\n"
+        "Path('agent-ran').touch()\nprint(" + repr(verdict()) + ")\n"
+    )
+    exe.chmod(0o700)
+    cfg = replace(config(tmp_path), workspace=root, omp=str(exe))
+    user = pwd.getpwuid(os.geteuid())
+    monkeypatch.setattr("bot.review.review_identity", lambda cfg: user)
+    monkeypatch.setattr("bot.review.agent_command", lambda cfg, args: args)
+    observed: list[bool] = []
+    monkeypatch.setattr(
+        "bot.review.terminate_reviewer", lambda cfg: observed.append(marker.exists())
+    )
+    assert (
+        parse_verdict(invoke(cfg, cfg.models[0], work, "fixture", lambda: False, outside=False))[
+            "verdict"
+        ]
+        == "pass"
+    )
+    assert observed == [False, True]
+
+
+def test_reviewer_checkout_serializes_two_jobs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    trees = Worktrees(config(tmp_path))
+    a_entered, b_attempted, b_entered, release = (threading.Event() for _ in range(4))
+
+    def checkout(pr: Pull, report: object) -> Iterator[Path]:
+        if pr.number == 1:
+            a_entered.set()
+            release.wait(5)
+        else:
+            b_entered.set()
+        yield tmp_path
+
+    monkeypatch.setattr(trees, "_checkout", checkout)
+    pr = Pull.from_api(REPO, raw())
+
+    def run(number: int) -> None:
+        if number == 2:
+            b_attempted.set()
+        with trees.checkout(replace(pr, number=number)):
+            pass
+
+    first = threading.Thread(target=run, args=(1,))
+    second = threading.Thread(target=run, args=(2,))
+    first.start()
+    assert a_entered.wait(2)
+    second.start()
+    try:
+        assert b_attempted.wait(2)
+        assert not b_entered.wait(0.3)
+    finally:
+        release.set()
+        first.join(timeout=2)
+        second.join(timeout=2)
+    assert b_entered.is_set() and not first.is_alive() and not second.is_alive()
+
+
+def test_cancelled_fetch_does_not_allocate_worktree(tmp_path: Path) -> None:
+    base, _ = local_fixture(tmp_path)
+    item = raw(OLD)
+    item["base"] = {"ref": "main", "sha": base}
+    trees = Worktrees(config(tmp_path))
+    with pytest.raises(Cancelled), trees.checkout(Pull.from_api(REPO, item)):
+        pytest.fail("stale head was checked out")
+    assert not any((tmp_path / "worktrees").iterdir())
+
+
+def test_unbound_owner_requests_remain_independent_of_auto_merge(tmp_path: Path) -> None:
+    cfg = replace(config(tmp_path), bound=frozenset())
+    gh = FakeGitHub(cfg, {**raw(), "auto_merge": {"enabled": True}})
+    gh.obs.update(owned=True, owners=["Tom"])
+    queue = Queue(tmp_path / "queue")
+    worker = Worker(cfg, queue, FakeClient(gh, cfg, HEAD))  # type: ignore[arg-type]
+    job = Job(1, REPO, 1, HEAD, "review", 1)
+    worker.policy(job, request_owners=True)
+    worker.policy(job, request_owners=True)
+    assert [path for path, _ in gh.writes] == [
+        "comment",
+        f"/repos/{REPO}/pulls/1/requested_reviewers",
+    ]
