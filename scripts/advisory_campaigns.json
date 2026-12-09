@@ -1,0 +1,70 @@
+[
+  {
+    "id": "ci-reliability", "repo": "spot64", "visibility": "public",
+    "location": "scheduled", "cadence_days": 7, "grace_days": 2,
+    "command": ["uv", "run", "--no-project", "python", "scripts/ci_reliability.py", "--days", "7", "--limit", "10", "--log-limit", "5"],
+    "scope": "Seven days, at most ten runs per workflow/scope and five test logs; public Actions evidence only.",
+    "findings": "Public advisory run artifact; review exact Actions evidence."
+  },
+  {
+    "id": "architecture-ui", "repo": "spot64", "visibility": "public",
+    "location": "scheduled", "cadence_days": 7, "grace_days": 2,
+    "command": ["uv", "run", "--offline", "--no-sync", "python", "scripts/health_report.py", "--issues"],
+    "scope": "Default-branch architecture and dependency consistency; existing UI measurements may be supplied locally. No live advisories.",
+    "findings": "Public advisory run artifact (stable report IDs and existing issue links)."
+  },
+  {
+    "id": "deployed-docs", "repo": "website", "visibility": "public",
+    "location": "scheduled", "cadence_days": 7, "grace_days": 2,
+    "command": ["python", "scripts/deployment.py"],
+    "scope": "Public deployed receipt, manifest and Pages history; does not deploy.",
+    "findings": "Public advisory run artifact."
+  },
+  {
+    "id": "release-links", "repo": "website", "visibility": "public",
+    "location": "scheduled", "cadence_days": 7, "grace_days": 2,
+    "command": ["python", "scripts/validate.py", "--live-releases"],
+    "scope": "Build local docs from trusted spot64 main first; check live public release metadata, not assets. Also run after Stable promotion.",
+    "findings": "Public advisory run artifact."
+  },
+  {
+    "id": "pages-deployment", "repo": "website", "visibility": "public",
+    "location": "existing schedule", "cadence_days": 1, "grace_days": 1,
+    "workflow": "pages.yml",
+    "scope": "Existing daily Pages schedule and its offline validation; observe run history only.",
+    "findings": "Existing Pages Actions history."
+  },
+  {
+    "id": "governance-drift", "repo": ".github", "visibility": "public",
+    "location": "maintainer on-demand", "cadence_days": 7, "grace_days": 2,
+    "command": ["uv", "run", "python", "-m", "scripts.governance_drift"],
+    "scope": "Public governance settings, board and rule observations; some require maintainer access.",
+    "findings": "Local maintainer report; never apply changes automatically."
+  },
+  {
+    "id": "lifecycle-briefing", "repo": ".github", "visibility": "public",
+    "location": "maintainer on-demand", "cadence_days": 7, "grace_days": 2,
+    "command": ["uv", "run", "python", "-m", "scripts.maintenance_briefing", "--mode", "periodic"],
+    "scope": "Public PR lifecycle, coordination, release and governance health; reuses local last-success timestamp.",
+    "findings": "Local maintainer briefing."
+  },
+  {
+    "id": "private-release-freshness", "repo": "authorised local source", "visibility": "private",
+    "location": "existing schedule", "cadence_days": 7, "grace_days": 2,
+    "scope": "Observe the existing weekly freshness schedule; run the release refresh briefing locally after each release.",
+    "findings": "Private maintainer channels only. Source/workflow supplied locally."
+  },
+  {
+    "id": "private-progress-capacity", "repo": "authorised local source", "visibility": "private",
+    "location": "maintainer on-demand", "cadence_days": 7, "grace_days": 2,
+    "scope": "Private progress, capacity and existing PR validation; run the source repository's documented reports locally.",
+    "findings": "Private maintainer channels only."
+  },
+  {
+    "id": "dependency-security", "repo": "authorised sources", "visibility": "private",
+    "location": "maintainer on-demand", "cadence_days": 7, "grace_days": 2,
+    "command": ["uv", "run", "python", "-m", "scripts.advisory_campaigns", "security", "--include-private", "REPO"],
+    "scope": "Read open Dependabot alerts (at most 100 per explicitly selected repository).",
+    "findings": "Private local output only; remediation requires maintainer approval."
+  }
+]

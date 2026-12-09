@@ -22,3 +22,54 @@ Both modes collect a fresh snapshot. Run the first at session start alongside `s
 The last complete collection timestamp is saved locally in `~/.local/state/spot64/maintenance-briefing.json`; use `--state /absolute/local/path.json` to override it (outside any Git checkout). The timestamp is stale after 24 hours (`--stale-hours N`), or before the first complete collection. Partial collections never advance it. No queue, PR, claim, or audit finding is persisted.
 
 Public-repository scope is the default; links to dependencies outside that scope are omitted, and arbitrary ticket/review/comment text is not reproduced. Use `--include-private` only for authorised private local use; its success timestamp is independent of the public scope. The governance audit is expressly public-only, so private governance enforcement remains unverified in that mode. This known limitation is disclosed separately from unavailable sources and does not prevent recording a successful collection. Never copy reports containing private information into public discussions, issues or repositories.
+
+## Advisory maintenance campaigns
+
+[`scripts/advisory_campaigns.json`](scripts/advisory_campaigns.json) lists the
+commands, owners, scope, cadence, execution location and destination of findings.
+The [weekly advisory workflow](.github/workflows/advisory-campaigns.yml) runs on
+Monday at 06:38 UTC (or by manual dispatch on `main`), reports CI reliability,
+architecture/UI coverage, deployed documentation and live release-link health,
+and retains a bounded public report per campaign for 30 days. It checks out only
+public default branches; it neither deploys nor changes repository state.
+The existing daily Pages workflow stays independent. Governance drift and
+the maintenance briefing remain maintainer-local because their sources require
+maintainer access; the briefing already records its last successful collection.
+
+```sh
+uv run python -m scripts.advisory_campaigns status
+```
+
+Status reads at most eight recent **scheduled** runs per workflow, including
+individual advisory job results (manual runs do not hide missed schedules).
+Cadence is measured from observed run creation, not an inferred cron dispatch:
+late means overdue, missed means overdue beyond grace. No observations or
+unavailable history are reported explicitly; older successes may be outside the
+window. On-demand reports without an existing receipt have unknown history.
+Failed collections, partial coverage and findings are distinct. Job summaries
+and artifacts contain public evidence only; follow exact job and issue links
+before deciding on changes. A completed partial collection is distinguished
+from a failed execution; neither blocks any PR. The repository token has
+read-only scope. Public Actions run/job metadata is readable anonymously; job
+logs can require additional access. Cross-repository token failures are reported
+as partial coverage, never retried using a PAT.
+Architecture/UI coverage is partial without separately supplied picture evidence
+(`health_report.py --visual-report PATH` or `--measurements PATH`); the reliability
+report describes its bounded run/log sample.
+
+Private campaigns are deliberately registered by generic purpose, not by
+repository identity. Authorised maintainers may use `status --include-private`
+and supply the existing private schedule as `--private-schedule REPO/WORKFLOW.yml`;
+the source's own documented release refresh, progress and capacity commands run
+locally with their documented inputs. Private campaigns are never executed by
+the public workflow. To review dependency/security hygiene locally:
+
+```sh
+uv run python -m scripts.advisory_campaigns security --include-private REPO
+```
+
+This reads a bounded set of open GitHub Dependabot alerts for each explicitly
+named repository (requires authorised alert access); private output must not be
+published, logged in public CI or attached to public issues. Security remediation
+and any proposed public disclosure require prior maintainer approval. All reports are advisory; they never create,
+close, label or comment on issues, open PRs, merge, publish or apply remediation.
