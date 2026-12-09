@@ -49,6 +49,10 @@ _WRAPPED_PUBLICATIONS = (
     "env GIT_TRACE=1 git push origin HEAD",
     "bash -c 'git push origin HEAD'",
     "git push>log",
+    "git -c a.b=y\r push origin HEAD",
+    "git -c a.b=y\u2028 push origin HEAD",
+    "git -c a.b=y\u2029 push origin HEAD",
+    "git push origin HEAD # --dry-run",
 )
 _OUTAGE_ALLOWED = (
     "git stash push -m wip",
@@ -56,6 +60,7 @@ _OUTAGE_ALLOWED = (
     "git push --dry-run origin HEAD",
     "git -C repo push -n",
     "echo 'git push'",
+    "echo ordinary; git push --dry-run",
 )
 
 
@@ -575,6 +580,7 @@ def test_hook_session_reruns_a_refreshed_copy_once(
     args, env = calls[0]
     assert args[1:] == [str(tmp_path / "spot64_coord.py"), "hook-session"]
     assert env["SPOT64_COORD_REFRESHED"] == "1"
+    assert 0 < float(env["SPOT64_COORD_SESSION_BUDGET"]) < 27
     assert capsys.readouterr().out == hook_output
 
 
@@ -653,7 +659,10 @@ def test_hook_session_reports_a_gc_error_after_the_status(
 
     assert coord.cmd_hook_session() == 0
     text = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
-    assert text == f"status\nspot64-coord gc did not run ({shown})"
+    assert text == (
+        f"status\nspot64-coord gc incomplete ({shown})"
+        "\nSession-start GC is incomplete; run `spot64-coord gc --apply` to retry."
+    )
 
 
 def test_escaped_titles_decode_back_to_the_title() -> None:
@@ -675,15 +684,23 @@ def test_hook_session_rerun_stays_within_the_hook_deadline(
         raise subprocess.TimeoutExpired(args, kwargs["timeout"])
 
     monkeypatch.delenv("SPOT64_COORD_REFRESHED", raising=False)
+    clock = [100.0]
+    monkeypatch.setattr(coord.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(coord, "INSTALL_DIR", tmp_path)
-    monkeypatch.setattr(coord, "refresh_installed_copy", lambda: True)
+
+    def refresh() -> bool:
+        clock[0] += 6
+        return True
+
+    monkeypatch.setattr(coord, "refresh_installed_copy", refresh)
     monkeypatch.setattr(coord.subprocess, "run", run)
     monkeypatch.setattr(coord, "status_lines", lambda: ["old status"])
     monkeypatch.setattr(coord, "gc", lambda *a, **k: [])
     monkeypatch.setattr(coord, "gc_repo", lambda: str(tmp_path))
 
     assert coord.cmd_hook_session() == 0
-    assert seen["timeout"] < 30 and seen["errors"] == "replace"
+    assert seen["timeout"] == 21 and seen["errors"] == "replace"
+    assert float(seen["env"]["SPOT64_COORD_SESSION_BUDGET"]) < seen["timeout"]
 
 
 def test_session_start_shares_a_deadline_and_reports_partial_status(
@@ -698,25 +715,34 @@ def test_session_start_shares_a_deadline_and_reports_partial_status(
         timeout = kwargs["timeout"]
         timeouts.append(timeout)
         if len(timeouts) == 1:
+            # GC gets its own time slice and finishes before the status lookups.
+            clock[0] += 2
+        elif len(timeouts) == 2:
             clock[0] += timeout - 2
-            return subprocess.CompletedProcess(args, 0, stdout="first read", stderr="")
-        clock[0] += timeout
-        raise subprocess.TimeoutExpired(args, timeout)
+        else:
+            clock[0] += timeout
+            raise subprocess.TimeoutExpired(args, timeout)
+        return subprocess.CompletedProcess(args, 0, stdout="first read", stderr="")
 
     def status() -> list[str]:
         coord.gh("first")
         coord.gh("second")
         return ["false success"]
 
+    def cleanup(*args: Any, **kwargs: Any) -> list[str]:
+        coord.gh("gc")
+        return ["removed /checkout/finished"]
+
+    monkeypatch.setattr(coord, "gc", cleanup)
+    monkeypatch.setattr(coord, "gc_repo", lambda: "/checkout")
     monkeypatch.setattr(coord.subprocess, "run", run)
     monkeypatch.setattr(coord, "status_lines", status)
     assert coord.cmd_hook_session() == 0
     text = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
     assert "status is incomplete" in text
-    assert "GC is incomplete" in text
+    assert "removed /checkout/finished" in text
     assert "false success" not in text
-    assert 0 < timeouts[0] < 25
-    assert timeouts[1:] == [2]
+    assert timeouts == [4, 25, 2]
     # A manual status or publication check must not inherit the startup deadline.
     assert coord.session_timeout() is None
 
@@ -740,6 +766,109 @@ def test_session_start_keeps_status_when_gc_is_incomplete(
     assert text.startswith("Ticket ownership and pending requests")
     assert "GC is incomplete" in text
     assert "spot64-coord gc --apply" in text
+
+
+def test_gc_read_commands_share_the_time_budget(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clock = [100.0]
+    monkeypatch.setattr(coord.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(coord, "_SESSION_DEADLINE", 104.0)
+    monkeypatch.setattr(coord.shutil, "which", lambda _: "/bin/lsof")
+    seen: list[tuple[str, float | None]] = []
+
+    def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append((args[0], kwargs.get("timeout")))
+        clock[0] += 1
+        if args[0] == "git" and "fetch" in args:
+            raise subprocess.TimeoutExpired(args, kwargs.get("timeout"))
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(coord.subprocess, "run", run)
+    coord.git(str(tmp_path), "status")
+    coord.process_cwds()
+    monkeypatch.setattr(coord, "linked_worktrees", lambda _: [{"worktree": str(tmp_path)}])
+    lines = coord.gc(str(tmp_path), apply=True)
+    assert seen == [("git", 4), ("lsof", 3), ("git", 2)]
+    assert "0 removed, 1 skipped" in lines[-1]
+
+
+def test_refresh_fetch_timeout_preserves_installed_copy_and_reports_failure(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.delenv("SPOT64_COORD_REFRESHED", raising=False)
+    monkeypatch.setattr(coord, "INSTALL_DIR", tmp_path)
+    (tmp_path / "repo").write_text(str(tmp_path))
+    installed = tmp_path / "spot64_coord.py"
+    installed.write_text("original")
+    calls = []
+
+    def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append((args, kwargs.get("timeout")))
+        raise subprocess.TimeoutExpired(args, kwargs.get("timeout"))
+
+    monkeypatch.setattr(coord.subprocess, "run", run)
+    monkeypatch.setattr(coord, "status_lines", lambda: ["Ticket ownership"])
+    monkeypatch.setattr(coord, "gc", lambda *a, **k: [])
+    monkeypatch.setattr(coord, "gc_repo", lambda: str(tmp_path))
+    assert coord.cmd_hook_session() == 0
+    assert len(calls) == 1
+    assert calls[0][0][-4:] == ["fetch", "-q", "origin", "main"]
+    assert calls[0][1] == 4
+    assert installed.read_text() == "original"
+    context = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+    assert "Ticket ownership" in context and "refresh unavailable" in context
+
+
+def test_gc_reports_completed_removals_and_stops_when_one_outlives_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(coord, "gh", lambda *args, **kwargs: "")
+    monkeypatch.setattr(coord, "process_cwds", lambda: [])
+    repo = _repo_with_origin(tmp_path)
+    first = _worktree(repo, "Spot64-pr1", "-b", "review/pr-1")
+    second = _worktree(repo, "Spot64-pr2", "-b", "review/pr-2")
+    third = _worktree(repo, "Spot64-pr3", "-b", "review/pr-3")
+    seen = []
+
+    def remove(repo: str, path: str, branch: str) -> tuple[bool, str | None]:
+        seen.append(path)
+        return (len(seen) == 1, None)
+
+    monkeypatch.setattr(coord, "start_removal", remove)
+    lines = coord.gc(str(repo), apply=True, recent_seconds=0)
+    assert len(seen) == 2
+    assert all(path in {str(first), str(second), str(third)} for path in seen)
+    assert lines[0].startswith("removed " + seen[0])
+    assert "1 removed, 1 skipped" in lines[1]
+    assert "continues in background" in lines[1] and seen[1] in lines[1]
+
+
+def test_started_removal_finishes_after_the_session_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo = _repo_with_origin(tmp_path)
+    worktree = _worktree(repo, "Spot64-pr1", "-b", "review/pr-1")
+    original = subprocess.Popen
+    processes = []
+
+    def delayed(args: list[str], **kwargs: Any) -> subprocess.Popen:
+        args = list(args)
+        args[2] = "import time; time.sleep(0.2); " + args[2]
+        process = original(args, **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", delayed)
+    monkeypatch.setattr(coord, "_SESSION_DEADLINE", coord.time.monotonic() + 0.05)
+    try:
+        assert coord.start_removal(str(repo), str(worktree), "review/pr-1") == (False, None)
+    finally:
+        for process in processes:
+            process.wait(timeout=5)
+    monkeypatch.setattr(subprocess, "Popen", original)
+    assert not worktree.exists()
+    assert _git(repo, "branch", "--list", "review/pr-1") == ""
 
 
 def _issue(repo: str, number: int, title: str, *labels: str) -> dict[str, Any]:

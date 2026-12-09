@@ -50,6 +50,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import unicodedata
 from collections.abc import Callable
@@ -82,7 +83,7 @@ OMP_HOOK = (
 _MACHINE_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 # Preserve the original conservative conflict gate. The narrower classification
 # below decides only whether an unavailable lookup must stop the command.
-_PUBLICATION_CANDIDATE = re.compile(r"\bgit\b.*\bpush\b|\bgh\s+pr\s+create\b")
+_PUBLICATION_CANDIDATE = re.compile(r"\bgit\b[^\n]*\bpush\b|\bgh\s+pr\s+create\b")
 _SHELL_SEGMENT = re.compile(r"""(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^;&|\n'"\\])+""")
 _SHELL_WORD = r"""(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s;&|'"\\])+"""
 _GIT_COMMAND = re.compile(
@@ -96,9 +97,10 @@ _LITERAL_ECHO = re.compile(r"^\s*echo\s+'[^']*'\s*$")
 _DRY_RUN_FLAGS = frozenset(("--dry-run", "-n"))
 _PUSH_VALUE_OPTIONS = frozenset(("-o", "--push-option", "--repo", "--receive-pack", "--exec"))
 
-# Leave margin below the clients' 30-second hook deadlines. Every subprocess
-# in a session shares the same budget; direct commands are unaffected.
-_SESSION_BUDGET = 22.0
+# Leave three seconds of margin below the clients' 30-second hook deadlines.
+# GC gets an early slice, then status gets the rest; direct commands are unaffected.
+_SESSION_BUDGET = 27.0
+_GC_BUDGET = 4.0
 _SESSION_DEADLINE: float | None = None
 
 
@@ -107,7 +109,7 @@ def session_timeout(timeout: float | None = None) -> float | None:
         return timeout
     remaining = _SESSION_DEADLINE - time.monotonic()
     if remaining <= 0:
-        raise TimeoutError("session-start time budget exhausted; run spot64-coord status")
+        raise TimeoutError("session-start time budget exhausted")
     return remaining if timeout is None else min(timeout, remaining)
 
 
@@ -959,13 +961,13 @@ REBUILDABLE = frozenset(
 GC_GH_TIMEOUT = 30
 
 
-def git(workdir: str, *args: str) -> subprocess.CompletedProcess[str]:
+def git(workdir: str, *args: str, bounded: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["git", "--no-optional-locks", "-C", workdir, *args],
         capture_output=True,
         text=True,
         encoding="utf-8",
-        timeout=session_timeout(),
+        timeout=session_timeout() if bounded else None,
     )
 
 
@@ -1089,68 +1091,138 @@ def has_review_status(repo: str, commit: str) -> bool:
     return out.strip() not in ("", "0")
 
 
-def gc(repo: str, apply: bool, recent_seconds: int = GC_RECENT_SECONDS) -> list[str]:
-    """Remove the repository's finished worktrees (dry run unless `apply`).
+def remove_worktree(repo: str, path: str, branch: str) -> str | None:
+    """Finish an already-authorised removal without interrupting Git mid-delete."""
+    removed = git(repo, "worktree", "remove", "--force", path, bounded=False)
+    if removed.returncode != 0:
+        return removed.stderr.strip()
+    if branch.startswith("review/"):
+        git(repo, "branch", "-D", branch, bounded=False)
+    return None
 
-    Returns one line per linked worktree. Never touches the main checkout, never deletes
-    a branch other than a local `review/*` branch, and stops if `git fetch` fails.
-    """
-    fetched = subprocess.run(
-        ["git", "-C", repo, "fetch", "-q", "--prune", "origin"],
-        capture_output=True,
-        timeout=session_timeout(120),
+
+def start_removal(repo: str, path: str, branch: str) -> tuple[bool, str | None]:
+    """Return (finished, error). A slow removal outlives the session hook."""
+    remaining = session_timeout()
+    if remaining is None:
+        return True, remove_worktree(repo, path, branch)
+    # An independent process group and a temporary file instead of a pipe
+    # let the already-authorised operation finish after the hook stops waiting.
+    runner = (
+        "import runpy, sys; "
+        "remove = runpy.run_path(sys.argv[1])['remove_worktree']; "
+        "error = remove(*sys.argv[2:]); "
+        "sys.exit(error if error is not None else 0)"
     )
-    if fetched.returncode != 0:
-        return ["gc: git fetch failed, nothing removed"]
-    remote_repo = checkout_repo(repo)
-    cwds = process_cwds()
-    states: dict[str, str] | None = None
-    lines: list[str] = []
-    for entry in linked_worktrees(repo):
-        path = os.path.realpath(entry["worktree"])
-        if "prunable" in entry or not os.path.isdir(path):
-            continue
-        head = entry.get("HEAD", "")
-        remote = [
-            ref.strip()
-            for ref in git(repo, "branch", "-r", "--contains", head).stdout.splitlines()
-            if "->" not in ref
-        ]
-        branch = entry.get("branch", "").removeprefix("refs/heads/")
-        own = [f"origin/{branch}"] if branch else remote
-        if states is None:
-            states = pull_request_states(remote_repo) if remote_repo else {}
-        pushed = bool(remote) or head in states
-        remove, reason = gc_verdict(
-            locked="locked" in entry,
-            in_use=None
-            if cwds is None
-            else any(cwd == path or cwd.startswith(path + os.sep) for cwd in cwds),
-            changes=unsafe_files(path),
-            recent=changed_since(path, recent_seconds),
-            merged="origin/main" in remote,
-            pr_closed=states.get(head) in ("MERGED", "CLOSED"),
-            pushed=pushed,
-            disposable=not branch or branch.startswith("review/"),
-            superseded=any(
-                ref in remote and git(repo, "rev-parse", ref).stdout.strip() != head for ref in own
-            ),
-            reviewed=pushed and remote_repo is not None and has_review_status(remote_repo, head),
+    creationflags = 0
+    if sys.platform == "win32":
+        creationflags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+    with tempfile.TemporaryFile() as output:
+        process = subprocess.Popen(
+            [sys.executable, "-c", runner, str(Path(__file__).resolve()), repo, path, branch],
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=output,
+            start_new_session=sys.platform != "win32",
+            creationflags=creationflags,
         )
-        if not remove:
-            lines.append(f"kept {path}: {reason}")
-            continue
-        if not apply:
-            lines.append(f"would remove {path}: {reason}")
-            continue
-        removed = git(repo, "worktree", "remove", "--force", path)
-        if removed.returncode != 0:
-            lines.append(f"failed to remove {path}: {removed.stderr.strip()}")
-            continue
-        if branch.startswith("review/"):
-            git(repo, "branch", "-D", branch)
-        lines.append(f"removed {path}: {reason}")
-    git(repo, "worktree", "prune")
+        try:
+            code = process.wait(timeout=remaining)
+        except TimeoutExpired:
+            # Never terminate this child: Git may already have deleted tracked
+            # files. It will also finish deleting the eligible review branch.
+            return False, None
+        if code == 0:
+            return True, None
+        output.seek(0)
+        return True, output.read().decode("utf-8", errors="replace").strip()
+
+
+def gc(repo: str, apply: bool, recent_seconds: int = GC_RECENT_SECONDS) -> list[str]:
+    """Remove finished worktrees; preserve completed results if the hook runs out of time."""
+    entries: list[dict[str, str]] | None = None
+    lines: list[str] = []
+    processed = 0
+
+    def partial(reason: str) -> list[str]:
+        removed = sum(line.startswith("removed ") for line in lines)
+        skipped = "unknown" if entries is None else str(len(entries) - processed)
+        lines.append(f"gc: partial ({removed} removed, {skipped} skipped): {reason}")
+        return lines
+
+    try:
+        entries = [
+            entry
+            for entry in linked_worktrees(repo)
+            if "prunable" not in entry and os.path.isdir(entry["worktree"])
+        ]
+        if not entries:
+            git(repo, "worktree", "prune")
+            return lines
+        fetched = subprocess.run(
+            ["git", "-C", repo, "fetch", "-q", "--prune", "origin"],
+            capture_output=True,
+            timeout=session_timeout(120),
+        )
+        if fetched.returncode != 0:
+            return partial("git fetch failed, nothing removed")
+        remote_repo = checkout_repo(repo)
+        cwds = process_cwds()
+        states: dict[str, str] | None = None
+        for entry in entries:
+            path = os.path.realpath(entry["worktree"])
+            head = entry.get("HEAD", "")
+            remote = [
+                ref.strip()
+                for ref in git(repo, "branch", "-r", "--contains", head).stdout.splitlines()
+                if "->" not in ref
+            ]
+            branch = entry.get("branch", "").removeprefix("refs/heads/")
+            own = [f"origin/{branch}"] if branch else remote
+            if states is None:
+                states = pull_request_states(remote_repo) if remote_repo else {}
+            pushed = bool(remote) or head in states
+            remove, reason = gc_verdict(
+                locked="locked" in entry,
+                in_use=None
+                if cwds is None
+                else any(cwd == path or cwd.startswith(path + os.sep) for cwd in cwds),
+                changes=unsafe_files(path),
+                recent=changed_since(path, recent_seconds),
+                merged="origin/main" in remote,
+                pr_closed=states.get(head) in ("MERGED", "CLOSED"),
+                pushed=pushed,
+                disposable=not branch or branch.startswith("review/"),
+                superseded=any(
+                    ref in remote and git(repo, "rev-parse", ref).stdout.strip() != head
+                    for ref in own
+                ),
+                reviewed=pushed
+                and remote_repo is not None
+                and has_review_status(remote_repo, head),
+            )
+            if not remove:
+                lines.append(f"kept {path}: {reason}")
+            elif not apply:
+                lines.append(f"would remove {path}: {reason}")
+            else:
+                finished, error = start_removal(repo, path, branch)
+                if not finished:
+                    processed += 1
+                    return partial(
+                        f"removal started and continues in background: {path}; "
+                        "wait for it to finish before retrying"
+                    )
+                if error is not None:
+                    lines.append(f"failed to remove {path}: {error}")
+                else:
+                    lines.append(f"removed {path}: {reason}")
+            processed += 1
+        git(repo, "worktree", "prune")
+    except (TimeoutError, TimeoutExpired) as error:
+        if _SESSION_DEADLINE is None:
+            raise
+        return partial(_hook_error(error))
     return lines
 
 
@@ -1184,7 +1256,7 @@ def refresh_installed_copy() -> bool:
     """Update the installed copy from the first of TOOL_REFS that has the tool.
 
     Fetches only those branches; the checkout's working tree is never touched.
-    Any failure keeps the installed copy as it is. Returns whether the copy changed.
+    Reports a failed fetch/show to the session rather than claiming it refreshed.
     """
     repo_file = INSTALL_DIR / "repo"
     if not repo_file.exists():
@@ -1193,32 +1265,32 @@ def refresh_installed_copy() -> bool:
     installed = INSTALL_DIR / "spot64_coord.py"
     for ref in TOOL_REFS:
         remote, _, branch = ref.partition("/")
-        try:
-            subprocess.run(
-                ["git", "-C", repo, "fetch", "-q", remote, branch],
-                capture_output=True,
-                timeout=session_timeout(4),
-            )
-            shown = subprocess.run(
-                ["git", "-C", repo, "show", f"{ref}:{TOOL_PATH}"],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                timeout=session_timeout(2),
-            )
-        except (OSError, TimeoutExpired):
-            return False
+        fetched = subprocess.run(
+            ["git", "-C", repo, "fetch", "-q", remote, branch],
+            capture_output=True,
+            timeout=session_timeout(4),
+        )
+        if fetched.returncode != 0:
+            raise RuntimeError("git fetch failed; keeping installed copy")
+        shown = subprocess.run(
+            ["git", "-C", repo, "show", f"{ref}:{TOOL_PATH}"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            timeout=session_timeout(2),
+        )
         if shown.returncode == 0 and shown.stdout:
             if shown.stdout != installed.read_text(encoding="utf-8"):
                 installed.write_text(shown.stdout, encoding="utf-8")
                 return True
             return False
-    return False
+    raise RuntimeError("could not read refreshed coordination tool; keeping installed copy")
 
 
 # Set when hook-session reruns itself from a freshly installed copy, so the rerun neither
 # refreshes again nor loops.
 _REFRESHED_ENV = "SPOT64_COORD_REFRESHED"
+_BUDGET_ENV = "SPOT64_COORD_SESSION_BUDGET"
 
 
 def _is_hook_output(text: str) -> bool:
@@ -1243,7 +1315,8 @@ def _hook_error(error: BaseException) -> str:
 def cmd_hook_session() -> int:
     global _SESSION_DEADLINE
     previous = _SESSION_DEADLINE
-    _SESSION_DEADLINE = time.monotonic() + _SESSION_BUDGET
+    budget = min(_SESSION_BUDGET, float(os.environ.get(_BUDGET_ENV, _SESSION_BUDGET)))
+    _SESSION_DEADLINE = time.monotonic() + budget
     try:
         return _hook_session()
     finally:
@@ -1251,19 +1324,34 @@ def cmd_hook_session() -> int:
 
 
 def _hook_session() -> int:
-    if os.environ.get(_REFRESHED_ENV) != "1" and refresh_installed_copy():
+    global _SESSION_DEADLINE
+    refresh_note = ""
+    refreshed = False
+    if os.environ.get(_REFRESHED_ENV) != "1":
+        try:
+            refreshed = refresh_installed_copy()
+        except (OSError, RuntimeError, TimeoutExpired) as error:
+            refresh_note = f"\nspot64-coord refresh unavailable ({_hook_error(error)})"
+    if refreshed:
         # This process still runs the old code. Run the new copy so this session's status
         # already follows the updated rules.
         try:
+            remaining = session_timeout()
+            assert remaining is not None
+            if remaining <= 0.5:
+                raise TimeoutError("session-start time budget exhausted")
             rerun = subprocess.run(
                 [sys.executable, str(INSTALL_DIR / "spot64_coord.py"), "hook-session"],
-                env={**os.environ, _REFRESHED_ENV: "1"},
+                env={
+                    **os.environ,
+                    _REFRESHED_ENV: "1",
+                    _BUDGET_ENV: str(remaining - 0.5),
+                },
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                # Within the 30 s the SessionStart hook gets (merge_hooks).
-                timeout=session_timeout(20),
+                timeout=remaining,
             )
         except (OSError, TimeoutExpired):
             rerun = None
@@ -1271,27 +1359,33 @@ def _hook_session() -> int:
             print(rerun.stdout, end="")
             return 0
         # Otherwise fall through: this copy's status is still better than none.
-    # The hook informs a starting session, so any failure is reported and the hook goes on;
-    # the direct commands still fail loudly.
+    # Give cleanup its own early slice so slow GitHub status calls can't starve it.
+    # A started removal is independent of the slice; it isn't killed on timeout.
+    deadline = _SESSION_DEADLINE
+    assert deadline is not None
+    _SESSION_DEADLINE = min(deadline, time.monotonic() + _GC_BUDGET)
+    cleanup = ""
+    try:
+        gc_lines = gc(gc_repo(), apply=True)
+        removed = [line for line in gc_lines if line.startswith("removed ")]
+        failures = [line for line in gc_lines if line.startswith(("gc:", "failed to remove "))]
+        if removed:
+            cleanup += "\nFinished worktrees removed by `spot64-coord gc`:\n" + "\n".join(removed)
+        if failures:
+            cleanup += "\nSession-start GC is incomplete; run `spot64-coord gc --apply` to retry:\n"
+            cleanup += "\n".join(failures)
+    except (SystemExit, Exception) as error:
+        cleanup += f"\nspot64-coord gc incomplete ({_hook_error(error)})"
+        cleanup += "\nSession-start GC is incomplete; run `spot64-coord gc --apply` to retry."
+    finally:
+        _SESSION_DEADLINE = deadline
     try:
         text = "\n".join(status_lines())
     except (SystemExit, Exception) as error:
         text = f"spot64-coord: status unavailable ({_hook_error(error)})"
         if isinstance(error, (TimeoutError, TimeoutExpired)):
             text += "\nSession-start status is incomplete; run `spot64-coord status` to retry."
-    try:
-        gc_lines = gc(gc_repo(), apply=True)
-        removed = [line for line in gc_lines if line.startswith("removed ")]
-        failures = [line for line in gc_lines if line.startswith(("gc:", "failed to remove "))]
-        if removed:
-            text += "\nFinished worktrees removed by `spot64-coord gc`:\n" + "\n".join(removed)
-        if failures:
-            text += "\nSession-start GC is incomplete; run `spot64-coord gc --apply` to retry:\n"
-            text += "\n".join(failures)
-    except (SystemExit, Exception) as error:
-        text += f"\nspot64-coord gc did not run ({_hook_error(error)})"
-        if isinstance(error, (TimeoutError, TimeoutExpired)):
-            text += "\nSession-start GC is incomplete; run `spot64-coord gc --apply` to retry."
+    text += refresh_note + cleanup
     print(
         json.dumps(
             {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
