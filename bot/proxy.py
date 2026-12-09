@@ -213,8 +213,9 @@ class Proxy:
                 if op == "enable":
                     if not decision.enable:
                         raise PermissionError("merge policy refused")
-                    if not pr.auto_merge:
-                        self.github.land(pr)
+                    if not pr.auto_merge and self.github.land(pr):
+                        # A direct merge, not deferred auto-merge: log it as its own write.
+                        self.audit.record("merge", repo, number, head, "success")
                 elif op == "owners":
                     if not obs["owned"]:
                         raise PermissionError("no CODEOWNERS paths")

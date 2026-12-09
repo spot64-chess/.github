@@ -360,26 +360,39 @@ def test_proxy_exact_status_and_merge_guards(tmp_path: Path) -> None:
             proxy.execute(data)
 
 
+@pytest.fixture
+def no_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("bot.github.time.sleep", lambda seconds: None)
+
+
 class CleanGitHub(FakeGitHub):
     """GitHub refusing auto-merge because the pull request is already mergeable."""
 
     def __init__(self, cfg: Config, pr: dict[str, object], state: str, head: str) -> None:
         super().__init__(cfg, pr)
-        self.state, self.current_head = state, head
+        self.states, self.current_head = state.split(","), head
 
     def request(self, method: str, path: str, data: object = None, *, token: str = "") -> object:
         if path == "/graphql":
             self.writes.append((path, data))
             return {"data": {"enablePullRequestAutoMerge": None}, "errors": [{"type": "x"}]}
         if method == "GET":
-            return {"mergeable_state": self.state, "head": {"sha": self.current_head}}
+            state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
+            return {"mergeable_state": state, "head": {"sha": self.current_head}}
         return super().request(method, path, data, token=token)
 
 
 @pytest.mark.parametrize(
     "state,head,merged",
-    [("clean", HEAD, True), ("blocked", HEAD, False), ("clean", OLD, False)],
+    [
+        ("clean", HEAD, True),
+        ("unknown,unknown,clean", HEAD, True),
+        ("unknown", HEAD, False),
+        ("blocked", HEAD, False),
+        ("clean", OLD, False),
+    ],
 )
+@pytest.mark.usefixtures("no_sleep")
 def test_enable_merges_directly_only_when_clean_at_the_same_head(
     tmp_path: Path, state: str, head: str, merged: bool
 ) -> None:
@@ -390,6 +403,7 @@ def test_enable_merges_directly_only_when_clean_at_the_same_head(
     if merged:
         proxy.execute(rpc("enable"))
         assert gh.writes[-1] == merge
+        assert [r["operation"] for r in proxy.audit.tail()[:2]] == ["enable", "merge"]
     else:
         with pytest.raises(ValueError, match="GraphQL"):
             proxy.execute(rpc("enable"))

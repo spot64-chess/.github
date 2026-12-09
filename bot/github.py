@@ -275,18 +275,24 @@ class GitHub:
                 {"id": pr.node_id},
             )
 
-    def land(self, pr: Pull) -> None:
+    def land(self, pr: Pull) -> bool:
         """Squash-merge the exact head once the merge policy allows it.
 
         Auto-merge waits for the remaining requirements. GitHub refuses it for a
         pull request that is already mergeable ("clean status"), as when Gate
         finished before the review; that pull request is merged directly,
-        pinned to the same head.
+        pinned to the same head. Returns True for a direct merge.
         """
         try:
             self.auto_merge(pr, True)
+            return False
         except ValueError:
-            current = object_dict(self.request("GET", f"/repos/{pr.repo}/pulls/{pr.number}"))
+            # GitHub reports "unknown" for a few seconds while it recomputes.
+            for delay in (0, 2, 4, 8):
+                time.sleep(delay)
+                current = object_dict(self.request("GET", f"/repos/{pr.repo}/pulls/{pr.number}"))
+                if current.get("mergeable_state") != "unknown":
+                    break
             if (
                 current.get("mergeable_state") != "clean"
                 or object_dict(current["head"]).get("sha") != pr.head
@@ -297,6 +303,7 @@ class GitHub:
                 f"/repos/{pr.repo}/pulls/{pr.number}/merge",
                 {"merge_method": "squash", "sha": pr.head},
             )
+            return True
 
     def reviewers(self, pr: Pull, owners: tuple[str, ...]) -> None:
         users = [o[1:] for o in owners if "/" not in o and o[1:].casefold() != pr.author.casefold()]
