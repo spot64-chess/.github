@@ -538,8 +538,12 @@ def comment(
     def items(key: str) -> list[str]:
         entries = result[key]
         assert isinstance(entries, list)
-        # Never ping GitHub users/teams, regardless of what the model emits.
-        return ["- " + str(s).replace("@", "＠") for s in entries]
+        # Never ping GitHub users/teams, regardless of what the model emits, and
+        # keep its text from opening or closing the comment's HTML sections.
+        return [
+            "- " + str(s).replace("@", "＠").replace("&", "&amp;").replace("<", "&lt;")
+            for s in entries
+        ]
 
     def collapsed(title: str, body: str) -> list[str]:
         return [f"<details><summary>{title}</summary>", body, "</details>"]

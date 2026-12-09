@@ -1952,22 +1952,25 @@ def test_review_comment_keeps_findings_open_and_collapses_the_rest(verdict: str)
     result: dict[str, object] = {
         "verdict": verdict,
         "blocking": ["app.py:3: crashes; probe exited 1"] if verdict == "blocking" else [],
-        "should_fix": [],
-        "issues_unmet": [],
+        "should_fix": ["a.py:1: closes early </details> <b>"],
+        "issues_unmet": ["#9: criterion two unmet"],
         "suggestions": ["name the test after its case", "ping @someone"],
         "checked_fine": ["pytest: 2 passed"],
         "checks_run": ["pytest -q: 2 passed"],
         "limitations": [],
     }
     job = Job(1, REPO, 7, HEAD, "review", 1)
-    body = comment(job, "m/model", "unknown", BASE, result, {"x": 1}, outside=False)
+    body = comment(job, "m/model", "unknown", BASE, result, {"x": 1}, outside=True)
     lines = body.splitlines()
     assert lines[0] == f"## Spot64Bot review: {verdict}"
     assert f"`{HEAD[:7]}`" in lines[2] and f"blob/{BASE}/review-procedure.md" in lines[2]
     blocking = "1" if verdict == "blocking" else "0"
-    assert f"| {blocking} | 0 | 0 | 2 |" in body
+    assert f"| {blocking} | 1 | 1 | 2 |" in body
     assert ("### Blocking" in body) == (verdict == "blocking")
-    assert "### Should fix" not in body and "Issues closed but not fully met</summary>" not in body
+    assert "### Should fix" in body and "### Issues closed but not fully met" in body
+    assert "closes early &lt;/details> &lt;b>" in body and "</details> <b>" not in body
+    assert body.count("<details>") == body.count("</details>")
+    assert "Read-only outside-contributor review" in body
     for title in ("Suggestions (2)", "Checked and fine (1)", "Checks run (1)", "Audit record"):
         assert f"<details><summary>{title}</summary>" in body
     assert "Limitations" not in body
