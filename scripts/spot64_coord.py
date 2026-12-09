@@ -55,6 +55,7 @@ import unicodedata
 from collections.abc import Callable
 from functools import cache
 from pathlib import Path
+from subprocess import TimeoutExpired
 from typing import Any, NamedTuple
 
 ORG = "spot64-chess"
@@ -79,23 +80,44 @@ OMP_HOOK = (
     / "spot64-coord.js"
 )
 _MACHINE_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-# Match literal shell command segments, respecting quoted separators. Keep these
-# regexes portable: the OMP prefilter uses the same patterns before spawning Python.
+# Preserve the original conservative conflict gate. The narrower classification
+# below decides only whether an unavailable lookup must stop the command.
+_PUBLICATION_CANDIDATE = re.compile(r"\bgit\b.*\bpush\b|\bgh\s+pr\s+create\b")
 _SHELL_SEGMENT = re.compile(r"""(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^;&|\n'"\\])+""")
 _SHELL_WORD = r"""(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s;&|'"\\])+"""
-_GIT_PUSH = re.compile(
+_GIT_COMMAND = re.compile(
     rf"^\s*git\s+(?:(?:-C|-c|--git-dir|--work-tree|--namespace|--config-env|--attr-source|"
     rf"--super-prefix)(?:=|\s+){_SHELL_WORD}\s+|"
     r"(?:--no-optional-locks|--bare|--no-pager|--paginate|--literal-pathspecs|"
-    r"--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|-p|-P)\s+)*push(?=\s|$)"
+    r"--glob-pathspecs|--noglob-pathspecs|--icase-pathspecs|-p|-P)\s+)*"
+    r"([a-z][a-z0-9-]*)(?=\s|$|[<>])"
 )
-_GH_CREATE = re.compile(r"^\s*gh\s+pr\s+create(?=\s|$)")
+_LITERAL_ECHO = re.compile(r"^\s*echo\s+'[^']*'\s*$")
 _DRY_RUN_FLAGS = frozenset(("--dry-run", "-n"))
+_PUSH_VALUE_OPTIONS = frozenset(("-o", "--push-option", "--repo", "--receive-pack", "--exec"))
+
+# Leave margin below the clients' 30-second hook deadlines. Every subprocess
+# in a session shares the same budget; direct commands are unaffected.
+_SESSION_BUDGET = 22.0
+_SESSION_DEADLINE: float | None = None
+
+
+def session_timeout(timeout: float | None = None) -> float | None:
+    if _SESSION_DEADLINE is None:
+        return timeout
+    remaining = _SESSION_DEADLINE - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("session-start time budget exhausted; run spot64-coord status")
+    return remaining if timeout is None else min(timeout, remaining)
 
 
 def gh(*args: str, check: bool = True, timeout: float | None = None) -> str:
     result = subprocess.run(
-        ["gh", *args], capture_output=True, text=True, encoding="utf-8", timeout=timeout
+        ["gh", *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=session_timeout(timeout),
     )
     if check and result.returncode != 0:
         raise SystemExit(f"gh {' '.join(args)} failed: {result.stderr.strip()}")
@@ -165,10 +187,12 @@ def board_ticket(item: dict[str, Any]) -> Ticket:
 def git_dry_run(arguments: str) -> bool:
     words = iter(re.findall(_SHELL_WORD, arguments))
     for word in words:
+        if word.startswith("#"):
+            break
         word = word.strip("'\"")
         if word == "--":
             break
-        if word in ("-o", "--push-option"):
+        if word in _PUSH_VALUE_OPTIONS:
             next(words, None)
         elif word in _DRY_RUN_FLAGS:
             return True
@@ -176,13 +200,18 @@ def git_dry_run(arguments: str) -> bool:
 
 
 def publication_segment(command: str) -> str | None:
+    """A potentially publishing segment; ambiguous wrappers fail closed on lookup error."""
     for match in _SHELL_SEGMENT.finditer(command):
         segment = match.group()
-        if _GH_CREATE.match(segment):
-            return segment
-        push = _GIT_PUSH.match(segment)
-        if push and not git_dry_run(segment[push.end() :]):
-            return segment
+        if not _PUBLICATION_CANDIDATE.search(segment):
+            continue
+        direct = _GIT_COMMAND.match(segment)
+        if direct:
+            if direct.group(1) != "push" or git_dry_run(segment[direct.end() :]):
+                continue
+        elif _LITERAL_ECHO.fullmatch(segment):
+            continue
+        return segment
     return None
 
 
@@ -936,6 +965,7 @@ def git(workdir: str, *args: str) -> subprocess.CompletedProcess[str]:
         capture_output=True,
         text=True,
         encoding="utf-8",
+        timeout=session_timeout(),
     )
 
 
@@ -1003,7 +1033,11 @@ def process_cwds() -> list[str] | None:
     if not shutil.which("lsof"):
         return None
     out = subprocess.run(
-        ["lsof", "-a", "-d", "cwd", "-Fn"], capture_output=True, text=True, encoding="utf-8"
+        ["lsof", "-a", "-d", "cwd", "-Fn"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=session_timeout(),
     ).stdout
     return [os.path.realpath(line[1:]) for line in out.splitlines() if line.startswith("n")]
 
@@ -1062,7 +1096,9 @@ def gc(repo: str, apply: bool, recent_seconds: int = GC_RECENT_SECONDS) -> list[
     a branch other than a local `review/*` branch, and stops if `git fetch` fails.
     """
     fetched = subprocess.run(
-        ["git", "-C", repo, "fetch", "-q", "--prune", "origin"], capture_output=True, timeout=120
+        ["git", "-C", repo, "fetch", "-q", "--prune", "origin"],
+        capture_output=True,
+        timeout=session_timeout(120),
     )
     if fetched.returncode != 0:
         return ["gc: git fetch failed, nothing removed"]
@@ -1124,6 +1160,7 @@ def gc_repo() -> str:
         ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"],
         capture_output=True,
         text=True,
+        timeout=session_timeout(),
     ).stdout.strip()
     if top and checkout_repo():
         return str(Path(top).parent)
@@ -1158,16 +1195,18 @@ def refresh_installed_copy() -> bool:
         remote, _, branch = ref.partition("/")
         try:
             subprocess.run(
-                ["git", "-C", repo, "fetch", "-q", remote, branch], capture_output=True, timeout=15
+                ["git", "-C", repo, "fetch", "-q", remote, branch],
+                capture_output=True,
+                timeout=session_timeout(4),
             )
             shown = subprocess.run(
                 ["git", "-C", repo, "show", f"{ref}:{TOOL_PATH}"],
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
-                timeout=15,
+                timeout=session_timeout(2),
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, TimeoutExpired):
             return False
         if shown.returncode == 0 and shown.stdout:
             if shown.stdout != installed.read_text(encoding="utf-8"):
@@ -1202,6 +1241,16 @@ def _hook_error(error: BaseException) -> str:
 
 
 def cmd_hook_session() -> int:
+    global _SESSION_DEADLINE
+    previous = _SESSION_DEADLINE
+    _SESSION_DEADLINE = time.monotonic() + _SESSION_BUDGET
+    try:
+        return _hook_session()
+    finally:
+        _SESSION_DEADLINE = previous
+
+
+def _hook_session() -> int:
     if os.environ.get(_REFRESHED_ENV) != "1" and refresh_installed_copy():
         # This process still runs the old code. Run the new copy so this session's status
         # already follows the updated rules.
@@ -1214,9 +1263,9 @@ def cmd_hook_session() -> int:
                 encoding="utf-8",
                 errors="replace",
                 # Within the 30 s the SessionStart hook gets (merge_hooks).
-                timeout=20,
+                timeout=session_timeout(20),
             )
-        except (OSError, subprocess.TimeoutExpired):
+        except (OSError, TimeoutExpired):
             rerun = None
         if rerun is not None and rerun.returncode == 0 and _is_hook_output(rerun.stdout):
             print(rerun.stdout, end="")
@@ -1228,12 +1277,21 @@ def cmd_hook_session() -> int:
         text = "\n".join(status_lines())
     except (SystemExit, Exception) as error:
         text = f"spot64-coord: status unavailable ({_hook_error(error)})"
+        if isinstance(error, (TimeoutError, TimeoutExpired)):
+            text += "\nSession-start status is incomplete; run `spot64-coord status` to retry."
     try:
-        removed = [line for line in gc(gc_repo(), apply=True) if line.startswith("removed ")]
+        gc_lines = gc(gc_repo(), apply=True)
+        removed = [line for line in gc_lines if line.startswith("removed ")]
+        failures = [line for line in gc_lines if line.startswith(("gc:", "failed to remove "))]
         if removed:
             text += "\nFinished worktrees removed by `spot64-coord gc`:\n" + "\n".join(removed)
+        if failures:
+            text += "\nSession-start GC is incomplete; run `spot64-coord gc --apply` to retry:\n"
+            text += "\n".join(failures)
     except (SystemExit, Exception) as error:
         text += f"\nspot64-coord gc did not run ({_hook_error(error)})"
+        if isinstance(error, (TimeoutError, TimeoutExpired)):
+            text += "\nSession-start GC is incomplete; run `spot64-coord gc --apply` to retry."
     print(
         json.dumps(
             {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
@@ -1250,9 +1308,10 @@ def cmd_hook_pretool(event_file: str | None = None) -> int:
         else (json.load(sys.stdin))
     )
     command = event.get("tool_input", {}).get("command", "")
-    publication = publication_segment(command)
-    if publication is None:
+    if not _PUBLICATION_CANDIDATE.search(command):
         return 0
+    publication = publication_segment(command)
+    selection = publication or command
     cwd = event.get("tool_input", {}).get("workdir") or event.get("cwd") or os.getcwd()
     # Agents commonly select a worktree via a leading cd or git -C. Interpret
     # literal directories relative to the tool's working directory, not ours.
@@ -1260,13 +1319,17 @@ def cmd_hook_pretool(event_file: str | None = None) -> int:
     if cd:
         cwd = os.path.join(cwd, next(v for v in cd.groups() if v))
     workdir = cwd
-    git_push = _GIT_PUSH.match(publication)
-    if git_push:
-        words = iter(re.findall(_SHELL_WORD, git_push.group(0)))
+    git_command = _GIT_COMMAND.match(selection)
+    if git_command:
+        words = iter(re.findall(_SHELL_WORD, git_command.group(0)))
         for word in words:
             if word == "-C":
                 workdir = os.path.join(workdir, next(words).strip("'\""))
-    head = re.search(r"--head\s+(\S+)", publication)
+    else:
+        match = re.search(r'git\s+-C\s+(?:"([^"]+)"|\'([^\']+)\'|(\S+))', selection)
+        if match:
+            workdir = os.path.join(cwd, next(v for v in match.groups() if v))
+    head = re.search(r"--head\s+(\S+)", selection)
     reason = ""
     try:
         repo = checkout_repo(workdir)
@@ -1283,7 +1346,8 @@ def cmd_hook_pretool(event_file: str | None = None) -> int:
                 "handover and run `spot64-coord claim <N> --takeover`."
             )
     except (SystemExit, Exception) as error:
-        reason = f"cannot verify claims: {_hook_error(error)}. Retry before publishing."
+        if publication is not None:
+            reason = f"cannot verify claims: {_hook_error(error)}. Retry before publishing."
     if reason:
         print(
             json.dumps(
@@ -1310,29 +1374,35 @@ def omp_hook(installed: Path) -> str:
         + f"const python = {json.dumps(sys.executable)};\n"
         + (
             f"const script = {json.dumps(str(installed))};\n"
+            f"const candidate = new RegExp({json.dumps(_PUBLICATION_CANDIDATE.pattern)});\n"
             f"const segments = new RegExp({json.dumps(_SHELL_SEGMENT.pattern)}, 'g');\n"
-            f"const gitPush = new RegExp({json.dumps(_GIT_PUSH.pattern)});\n"
-            f"const ghCreate = new RegExp({json.dumps(_GH_CREATE.pattern)});\n"
+            f"const gitCommand = new RegExp({json.dumps(_GIT_COMMAND.pattern)});\n"
+            f"const literalEcho = new RegExp({json.dumps(_LITERAL_ECHO.pattern)});\n"
             f"const shellWord = new RegExp({json.dumps(_SHELL_WORD)}, 'g');\n"
             f"const dryRunFlags = new Set({json.dumps(sorted(_DRY_RUN_FLAGS))});\n"
+            f"const pushValueOptions = new Set({json.dumps(sorted(_PUSH_VALUE_OPTIONS))});\n"
             """import {mkdtemp, writeFile, rm} from "node:fs/promises";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 function isDryRun(args) {
   const words = args.match(shellWord) || [];
   for (let i = 0; i < words.length; i++) {
+    if (words[i].startsWith("#")) break;
     const word = words[i].replace(/^['"]|['"]$/g, "");
     if (word === "--") break;
-    if (word === "-o" || word === "--push-option") i++;
+    if (pushValueOptions.has(word)) i++;
     else if (dryRunFlags.has(word)) return true;
   }
   return false;
 }
 function isPublication(command) {
   for (const segment of command.match(segments) || []) {
-    if (ghCreate.test(segment)) return true;
-    const push = gitPush.exec(segment);
-    if (push && !isDryRun(segment.slice(push[0].length))) return true;
+    if (!candidate.test(segment)) continue;
+    const direct = gitCommand.exec(segment);
+    if (direct && (direct[1] !== "push" || isDryRun(segment.slice(direct[0].length))))
+      continue;
+    if (!direct && literalEcho.test(segment)) continue;
+    return true;
   }
   return false;
 }
@@ -1353,7 +1423,7 @@ function isPublication(command) {
   });
   pi.on("tool_call", async (event, ctx) => {
     if (event.toolName !== "bash" || typeof event.input.command !== "string"
-        || !isPublication(event.input.command)) return;
+        || !candidate.test(event.input.command)) return;
     let directory;
     try {
       directory = await mkdtemp(join(tmpdir(), "spot64-coord-"));
@@ -1368,7 +1438,8 @@ function isPublication(command) {
       if (decision.permissionDecision === "deny")
         return {block: true, reason: decision.permissionDecisionReason};
     } catch (err) {
-      return {block: true, reason: "spot64-coord: pre-publication check failed (" + err + ")"};
+      if (isPublication(event.input.command))
+        return {block: true, reason: "spot64-coord: pre-publication check failed (" + err + ")"};
     } finally {
       if (directory) await rm(directory, {recursive: true, force: true});
     }

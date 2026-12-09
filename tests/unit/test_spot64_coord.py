@@ -38,6 +38,72 @@ def test_ticket_in_branch(branch: str, ticket: str | None) -> None:
     assert coord.ticket_in_branch(branch) == ticket
 
 
+_WRAPPED_PUBLICATIONS = (
+    "GIT_TERMINAL_PROMPT=0 git push origin HEAD",
+    "timeout 120 git push origin HEAD",
+    "(git push origin HEAD)",
+    "command git push origin HEAD",
+    "GH_PROMPT_DISABLED=1 gh pr create --head feat/17-probe --fill",
+    "if ! git push origin HEAD; then echo failed; fi",
+    "/usr/bin/git push origin HEAD",
+    "env GIT_TRACE=1 git push origin HEAD",
+    "bash -c 'git push origin HEAD'",
+    "git push>log",
+)
+_OUTAGE_ALLOWED = (
+    "git stash push -m wip",
+    "git commit -m 'fix push hook'",
+    "git push --dry-run origin HEAD",
+    "git -C repo push -n",
+    "echo 'git push'",
+)
+
+
+@pytest.mark.parametrize("command", _WRAPPED_PUBLICATIONS)
+def test_wrapped_publications_fail_closed(command: str) -> None:
+    assert coord.is_push_command(command)
+
+
+@pytest.mark.parametrize(
+    ("command", "block_on_error"),
+    [(command, True) for command in _WRAPPED_PUBLICATIONS]
+    + [(command, False) for command in _OUTAGE_ALLOWED],
+)
+@pytest.mark.parametrize("outage", [False, True])
+def test_broad_conflict_gate_and_precise_outage_gate(
+    command: str,
+    block_on_error: bool,
+    outage: bool,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr(coord, "checkout_repo", lambda cwd: "spot64-chess/.github")
+    monkeypatch.setattr(coord, "current_branch", lambda cwd: "feat/17-probe")
+    reads = []
+
+    def conflicts(branch: str, repo: str) -> list[str]:
+        reads.append((branch, repo))
+        if outage:
+            raise SystemExit("synthetic outage")
+        return ["#17 is claimed by mac"]
+
+    monkeypatch.setattr(coord, "conflicts", conflicts)
+    event = tmp_path / "event.json"
+    event.write_text(json.dumps({"tool_input": {"command": command}}), encoding="utf-8")
+    assert coord.cmd_hook_pretool(str(event)) == 0
+    output = capsys.readouterr().out
+    assert reads == [("feat/17-probe", "spot64-chess/.github")]
+    if not outage or block_on_error:
+        decision = json.loads(output)["hookSpecificOutput"]
+        assert decision["permissionDecision"] == "deny"
+        assert ("synthetic outage" if outage else "claimed by mac") in decision[
+            "permissionDecisionReason"
+        ]
+    else:
+        assert not output
+
+
 @pytest.mark.parametrize(
     ("command", "blocked"),
     [
@@ -53,6 +119,10 @@ def test_ticket_in_branch(branch: str, ticket: str | None) -> None:
         ("git push --dry-run; git push origin HEAD", True),
         ("git push -o '--dry-run' origin HEAD", True),
         ("git push -o 'a note about --dry-run' origin HEAD", True),
+        ("git push --repo --dry-run origin HEAD", True),
+        ("git push --receive-pack --dry-run origin HEAD", True),
+        ("git push --exec --dry-run origin HEAD", True),
+        ("git push origin HEAD # --dry-run", True),
         ("git push '--dry-run' origin HEAD", False),
         ("gh pr create --base epic/371 --fill", True),
         ("git pull --ff-only", False),
@@ -201,15 +271,16 @@ import {readFile, stat} from "node:fs/promises";
 import {pathToFileURL} from "node:url";
 const {default: install} = await import(pathToFileURL(process.argv[1]));
 const callbacks = {};
-let mode = "missing", calls = 0, eventPath;
+let mode = "missing", calls = 0, eventPath, expectedCommand;
 const command = "echo '" + "x".repeat(200000) + "'; git -C repo push origin HEAD";
+const [wrapped, outageAllowed] = JSON.parse(process.argv[2]);
 install({
   on(name, fn) {callbacks[name] = fn;},
   async exec(_python, args) {
     ++calls;
     eventPath = args[2];
     const event = JSON.parse(await readFile(eventPath, "utf8"));
-    assert.equal(event.tool_input.command, command);
+    assert.equal(event.tool_input.command, expectedCommand);
     assert.equal(event.cwd, "fixture");
     if (mode === "missing") throw new Error("Python unavailable");
     if (mode === "failure") return {code: 1, stderr: "read failed", stdout: ""};
@@ -217,11 +288,11 @@ install({
     return {code: 0, stdout: mode === "deny" ? JSON.stringify({hookSpecificOutput: decision}) : ""};
   },
 });
-const call = command => callbacks.tool_call({toolName: "bash", input: {command}}, {cwd: "fixture"});
-for (const nonPublication of ["git stash push", "git commit -m 'fix push hook'",
-                             "git push --dry-run", "git -C repo push -n", "echo ordinary"]) {
-  assert.equal(await call(nonPublication), undefined);
-}
+const call = command => {
+  expectedCommand = command;
+  return callbacks.tool_call({toolName: "bash", input: {command}}, {cwd: "fixture"});
+};
+assert.equal(await call("echo ordinary"), undefined);
 assert.equal(calls, 0);
 const missing = await call(command);
 assert.equal(missing.block, true);
@@ -237,9 +308,34 @@ assert.deepEqual(await call(command), {block: true, reason: "conflict"});
 mode = "allow";
 assert.equal(await call(command), undefined);
 await assert.rejects(stat(eventPath), {code: "ENOENT"});
+// OMP must still consult Python on all formerly gated forms, but when the
+// executable itself is unavailable it may permit only recognised non-publishers.
+for (const [commands, blocksDuringFailure] of [[wrapped, true], [outageAllowed, false]]) {
+  for (const command of commands) {
+    mode = "deny";
+    assert.deepEqual(await call(command), {block: true, reason: "conflict"}, command);
+    mode = "missing";
+    const failed = await call(command);
+    if (blocksDuringFailure) {
+      assert.equal(failed.block, true, command);
+      assert.match(failed.reason, /Python unavailable/, command);
+    } else {
+      assert.equal(failed, undefined, command);
+    }
+    mode = "allow";
+    assert.equal(await call(command), undefined, command);
+  }
+}
 """
     subprocess.run(
-        ["node", "--input-type=module", "-e", driver, str(extension)],
+        [
+            "node",
+            "--input-type=module",
+            "-e",
+            driver,
+            str(extension),
+            json.dumps([_WRAPPED_PUBLICATIONS, _OUTAGE_ALLOWED]),
+        ],
         check=True,
         timeout=10,
         capture_output=True,
@@ -588,6 +684,62 @@ def test_hook_session_rerun_stays_within_the_hook_deadline(
 
     assert coord.cmd_hook_session() == 0
     assert seen["timeout"] < 30 and seen["errors"] == "replace"
+
+
+def test_session_start_shares_a_deadline_and_reports_partial_status(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setenv("SPOT64_COORD_REFRESHED", "1")
+    clock = [100.0]
+    monkeypatch.setattr(coord.time, "monotonic", lambda: clock[0])
+    timeouts = []
+
+    def run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        timeout = kwargs["timeout"]
+        timeouts.append(timeout)
+        if len(timeouts) == 1:
+            clock[0] += timeout - 2
+            return subprocess.CompletedProcess(args, 0, stdout="first read", stderr="")
+        clock[0] += timeout
+        raise subprocess.TimeoutExpired(args, timeout)
+
+    def status() -> list[str]:
+        coord.gh("first")
+        coord.gh("second")
+        return ["false success"]
+
+    monkeypatch.setattr(coord.subprocess, "run", run)
+    monkeypatch.setattr(coord, "status_lines", status)
+    assert coord.cmd_hook_session() == 0
+    text = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+    assert "status is incomplete" in text
+    assert "GC is incomplete" in text
+    assert "false success" not in text
+    assert 0 < timeouts[0] < 25
+    assert timeouts[1:] == [2]
+    # A manual status or publication check must not inherit the startup deadline.
+    assert coord.session_timeout() is None
+
+
+@pytest.mark.parametrize("timeout", [True, False])
+def test_session_start_keeps_status_when_gc_is_incomplete(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], timeout: bool
+) -> None:
+    monkeypatch.setenv("SPOT64_COORD_REFRESHED", "1")
+    monkeypatch.setattr(coord, "status_lines", lambda: ["Ticket ownership and pending requests"])
+    monkeypatch.setattr(coord, "gc_repo", lambda: "/checkout")
+
+    def cleanup(*args: Any, **kwargs: Any) -> list[str]:
+        if timeout:
+            raise subprocess.TimeoutExpired(["git", "fetch"], 5)
+        return ["gc: git fetch failed, nothing removed"]
+
+    monkeypatch.setattr(coord, "gc", cleanup)
+    assert coord.cmd_hook_session() == 0
+    text = json.loads(capsys.readouterr().out)["hookSpecificOutput"]["additionalContext"]
+    assert text.startswith("Ticket ownership and pending requests")
+    assert "GC is incomplete" in text
+    assert "spot64-coord gc --apply" in text
 
 
 def _issue(repo: str, number: int, title: str, *labels: str) -> dict[str, Any]:
