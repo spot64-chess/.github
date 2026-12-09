@@ -66,12 +66,15 @@ class Run:
     result: str
     url: str
     finished: datetime
+    event: str = "schedule"
 
 
 @dataclass(frozen=True)
 class History:
     runs: list[Run]
     complete: bool = True
+    results_complete: bool = True
+    manual_complete: bool = True
 
 
 def timestamp(value: str) -> datetime:
@@ -79,9 +82,10 @@ def timestamp(value: str) -> datetime:
 
 
 def schedule_state(campaign: Campaign, history: History, now: datetime) -> str:
-    if not history.runs:
+    scheduled = [run for run in history.runs if run.event == "schedule"]
+    if not scheduled:
         return "never run" if history.complete else "unknown"
-    elapsed = now - max(run.created for run in history.runs)
+    elapsed = now - max(run.created for run in scheduled)
     cadence = timedelta(days=campaign.cadence_days)
     if elapsed > cadence + timedelta(days=campaign.grace_days):
         return "missed" if history.complete else "unknown"
@@ -112,67 +116,105 @@ def workflow_history(
     repo: str, workflow: str, job_names: tuple[str, ...] = ()
 ) -> dict[str, History]:
     names = job_names or (workflow,)
-    rows = read_api(
-        f"repos/{ORG}/{repo}/actions/workflows/{workflow}/runs"
-        f"?branch=main&event=schedule&per_page={HISTORY_LIMIT}"
-    )
-    if not isinstance(rows, dict) or not isinstance(rows.get("workflow_runs"), list):
-        return {name: History([], False) for name in names}
     observations: dict[str, list[Run]] = {name: [] for name in names}
-    complete: dict[str, bool] = dict.fromkeys(names, True)
-    for row in rows["workflow_runs"]:
+    results_complete = dict.fromkeys(names, True)
+    events_complete = {}
+    rows: list[tuple[str, dict[str, Any]]] = []
+    for event in ("schedule", "workflow_dispatch"):
+        response = read_api(
+            f"repos/{ORG}/{repo}/actions/workflows/{workflow}/runs"
+            f"?branch=main&event={event}&per_page={HISTORY_LIMIT}"
+        )
+        available = isinstance(response, dict) and isinstance(response.get("workflow_runs"), list)
+        events_complete[event] = available
+        if available:
+            rows.extend((event, row) for row in response["workflow_runs"])
+    for event, row in rows:
         run_id = int(row["id"])
         url = f"https://github.com/{ORG}/{repo}/actions/runs/{run_id}"
         created = timestamp(row["created_at"])
         finished = timestamp(row["updated_at"])
         if not job_names:
-            observations[workflow].append(Run(created, result_of(row), url, finished))
+            observations[workflow].append(Run(created, result_of(row), url, finished, event))
             continue
         jobs = read_api(f"repos/{ORG}/{repo}/actions/runs/{run_id}/jobs?per_page=100&filter=all")
         for name in job_names:
-            if not isinstance(jobs, dict):
-                complete[name] = False
-                continue
-            match = max(
-                (job for job in jobs.get("jobs", []) if job["name"] == name),
-                key=lambda job: (job.get("run_attempt", 1), job["id"]),
-                default=None,
+            available = isinstance(jobs, dict)
+            match = (
+                max(
+                    (job for job in jobs.get("jobs", []) if job["name"] == name),
+                    key=lambda job: (job.get("run_attempt", 1), job["id"]),
+                    default=None,
+                )
+                if available
+                else None
             )
-            if jobs.get("total_count", 0) > 100:
-                complete[name] = False
+            if not available or jobs.get("total_count", 0) > 100:
+                results_complete[name] = False
             if match is None:
-                result = "pending" if result_of(row) == "pending" else "unknown"
-                complete[name] = False
-                observations[name].append(Run(created, result, url, finished))
+                result = result_of(row)
+                # A workflow failure before job creation is still a failed collection;
+                # workflow success alone cannot prove the missing job succeeded.
+                if result == "success":
+                    result = "unknown"
+                results_complete[name] = False
+                observations[name].append(Run(created, result, url, finished, event))
             else:
                 observations[name].append(
-                    Run(created, job_result(match), f"{url}/job/{int(match['id'])}", finished)
+                    Run(
+                        created, job_result(match), f"{url}/job/{int(match['id'])}", finished, event
+                    )
                 )
     # The newest eight scheduled runs establish recency even if there are older runs.
     # A missing success within that window is explicitly reported as unobserved.
-    return {name: History(observations[name], complete[name]) for name in names}
+    return {
+        name: History(
+            observations[name],
+            events_complete["schedule"],
+            results_complete[name],
+            events_complete["workflow_dispatch"],
+        )
+        for name in names
+    }
 
 
 def describe(campaign: Campaign, history: History, now: datetime) -> str:
-    latest = max(history.runs, key=lambda run: run.created, default=None)
+    scheduled = [run for run in history.runs if run.event == "schedule"]
+    manual = [run for run in history.runs if run.event == "workflow_dispatch"]
+    latest = max(scheduled, key=lambda run: run.created, default=None)
+    latest_manual = max(manual, key=lambda run: run.created, default=None)
     success = max(
         (run for run in history.runs if run.result in {"success", "partial"}),
         key=lambda run: run.finished,
         default=None,
     )
     state = schedule_state(campaign, history, now)
-    coverage = "complete history" if history.complete else "partial history"
+    coverage = (
+        "complete history" if history.complete and history.results_complete else "partial history"
+    )
     if latest:
         coverage = f"{coverage}; latest collection {latest.result}"
+    if campaign.id == "ci-reliability":
+        coverage += "; intentional bounded run/log sample"
+    elif campaign.id == "architecture-ui":
+        coverage += "; UI measurements, CI reliability and live advisories separate"
     last = (
         f"{success.finished.date()} ({success.result}) {success.url}"
         if success
         else "none observed"
     )
     recent = f"{latest.result} {latest.url}" if latest else "none observed"
+    manual_status = (
+        f"{latest_manual.result} {latest_manual.url} ({len(manual)} observed)"
+        if latest_manual
+        else "none observed"
+        if history.manual_complete
+        else "unavailable"
+    )
     return (
         f"{campaign.id}: {campaign.cadence_days}d + {campaign.grace_days}d grace; "
-        f"{state}; last success: {last}; latest: {recent}; coverage: {coverage}"
+        f"{state}; last success: {last}; latest: {recent}; latest manual: {manual_status}; "
+        f"coverage: {coverage}"
     )
 
 
@@ -222,6 +264,9 @@ class Finding:
     fingerprint: str
     detail: str
     links: tuple[str, ...] = ()
+    priority: int = 2
+    title_terms: tuple[str, ...] = ()
+    known: bool = False
 
 
 def deduplicate(findings: list[Finding]) -> list[Finding]:
@@ -235,6 +280,9 @@ def deduplicate(findings: list[Finding]) -> list[Finding]:
                 finding.fingerprint,
                 previous.detail,
                 tuple(sorted(set(previous.links) | set(finding.links))),
+                min(previous.priority, finding.priority),
+                previous.title_terms,
+                previous.known or finding.known,
             )
     return list(merged.values())
 
@@ -253,6 +301,63 @@ def public_links(text: str) -> tuple[str, ...]:
     )
 
 
+def stable_key(prefix: str, *parts: str) -> str:
+    identity = "\0".join(parts)
+    return f"{prefix}:{hashlib.sha256(identity.encode()).hexdigest()[:16]}"
+
+
+def known_issue_links(finding: Finding, issues: list[dict[str, Any]], repo: str) -> tuple[str, ...]:
+    """Like the source architecture report, require an exact ID or specific evidence."""
+    marker = re.compile(rf"(?<![\w:.-]){re.escape(finding.fingerprint)}(?![\w:.-])")
+    links = set()
+    prefix = f"https://github.com/{ORG}/{repo}/issues/"
+    for issue in issues:
+        url = issue.get("html_url", "")
+        if "pull_request" in issue or not re.fullmatch(re.escape(prefix) + r"\d+", url):
+            continue
+        title = str(issue.get("title", ""))
+        text = f"{title}\n{issue.get('body') or ''}"
+        if marker.search(text) or (
+            finding.title_terms
+            and all(term.casefold() in title.casefold() for term in finding.title_terms)
+        ):
+            links.add(url)
+    return tuple(sorted(links))
+
+
+def track_findings(findings: list[Finding], repo: str) -> tuple[list[Finding], str, bool]:
+    issues = read_api(f"repos/{ORG}/{repo}/issues?state=open&per_page=100")
+    if not isinstance(issues, list):
+        return findings, "Known issues: unavailable", True
+    result = []
+    for finding in deduplicate(findings):
+        links = known_issue_links(finding, issues, repo)
+        result.append(
+            Finding(
+                finding.fingerprint,
+                finding.detail,
+                tuple(sorted(set(finding.links) | set(links))),
+                finding.priority,
+                finding.title_terms,
+                bool(links),
+            )
+        )
+    return (
+        result,
+        f"Known issues: {sum(f.known for f in result)} matched; first 100 source rows at most",
+        len(issues) == 100,
+    )
+
+
+CI_CLASS = {
+    "infrastructure": (1, "Inspect infrastructure failure evidence."),
+    "infrastructure/runner unacquired": (1, "Inspect runner capacity evidence."),
+    "cancellation/infrastructure": (1, "Inspect infrastructure cancellation evidence."),
+    "cancellation/unknown": (2, "Inspect unexplained cancellation."),
+    "source/test failure evidence": (0, "Inspect observed failed test evidence."),
+}
+
+
 def reliability_report(text: str) -> tuple[list[str], list[Finding], bool]:
     coverage: list[str] = []
     partial = False
@@ -264,15 +369,23 @@ def reliability_report(text: str) -> tuple[list[str], list[Finding], bool]:
     )
     for match in scopes:
         coverage.append(match[0])
-        partial |= int(match[3]) != int(match[4])
+        # The registered run limit deliberately samples the matching history.
     partial |= len(scopes) != 4
-    logs = re.findall(r": (\d+)/(\d+) fetched; (\d+) with recognized durations", text)
-    fetched = sum(int(row[0]) for row in logs)
-    eligible = sum(int(row[1]) for row in logs)
-    coverage.append(
-        f"Test logs: {fetched}/{eligible} fetched; bounded sampling; job/step evidence otherwise."
-    )
-    partial |= fetched < eligible
+    logs = re.search(r"^Test job logs: (\d+)/(\d+) eligible \(requested (\d+);", text, re.M)
+    if logs:
+        fetched, eligible, requested = map(int, logs.groups())
+        coverage.append(
+            f"Test logs: {fetched}/{eligible} fetched, {requested} requested (bounded sample)."
+        )
+        if fetched < requested:
+            partial = True
+            coverage.append(
+                f"{requested - fetched} requested logs unreadable; "
+                "failed-test entries may be missing."
+            )
+    else:
+        partial = True
+        coverage.append("Test log coverage unknown; failed-test entries may be missing.")
     counts = re.search(r"^Runs=\d+; observed attempts=\d+; rerun attempts=\d+;", text, re.M)
     if counts:
         coverage.append(counts[0])
@@ -283,30 +396,80 @@ def reliability_report(text: str) -> tuple[list[str], list[Finding], bool]:
     )
     if gaps:
         coverage.append(gaps[0])
-        partial |= int(gaps[1]) > 0 or int(gaps[2]) > 0
-    # Exact attempt/job identifiers are stable; never copy arbitrary log or annotation text.
+        partial |= int(gaps[1]) > 0
+    outcome_line = re.search(r"^Job outcomes: (.*)$", text, re.M)
+    if outcome_line:
+        # Unknown failures lack exact source job links; retain their count without
+        # inventing a cause or treating absent logs as evidence of absence.
+        for category in (
+            "failure/unknown",
+            "gate failure (derived)",
+            "source/test failure evidence",
+        ):
+            count = re.search(rf"'{re.escape(category)}': (\d+)", outcome_line[1])
+            if count:
+                coverage.append(f"Job outcomes: {category}={count[1]}")
     findings = []
-    for match in re.finditer(r"^- (\d+)/(\d+) .+?(?:; job (\d+)| \(job (\d+)\):)", text, re.M):
-        run, attempt = match[1], match[2]
-        job = match[3] or match[4]
+    superseded = set()
+    for match in re.finditer(r"^- (\d+)/\d+ (.+?): ([^;\n]+); job (\d+)$", text, re.M):
+        run, name, classification, job = match.groups()
+        if classification == "cancellation/supersession":
+            superseded.add(job)
+            continue
+        category = classification.removesuffix(" (runner not acquired)")
+        if category not in CI_CLASS:
+            continue
+        priority, detail = CI_CLASS[category]
         link = f"https://github.com/{ORG}/spot64/actions/runs/{run}/job/{job}"
         findings.append(
             Finding(
-                f"ci:{run}:{attempt}:{job}",
-                "Inspect failed-test, cancellation or infrastructure evidence for this job.",
+                stable_key("ci", name, classification),
+                f"{classification}: {detail}",
                 (link,),
+                priority,
+                (name, category),
             )
         )
-    for match in re.finditer(r"(\d+)/(\d+) failed → (\d+)/(\d+) passed;", text):
-        left, right = match[1], match[3]
+    coverage.append(
+        f"Routine supersession cancellations: {len(superseded)} (not individual findings)."
+    )
+    failed_tests: dict[str, set[str]] = {}
+    failed_jobs: dict[str, set[str]] = {}
+    for match in re.finditer(r"^- (\d+)/\d+ (.+?) \(job (\d+)\): (.+)$", text, re.M):
+        run, name, job, test = match.groups()
+        failed_tests.setdefault(name, set()).add(test)
+        failed_jobs.setdefault(name, set()).add(
+            f"https://github.com/{ORG}/spot64/actions/runs/{run}/job/{job}"
+        )
+    # A large burst of failed tests in one job must not crowd out distinct
+    # infrastructure or cancellation problems in the bounded advisory.
+    for name, tests in failed_tests.items():
         findings.append(
             Finding(
-                f"ci:retry:{left}:{match[2]}:{right}:{match[4]}",
-                "Compare failed and passed attempts; a test-step retry candidate "
-                "is not proof of flakiness.",
+                stable_key("ci", name, "source/test failure evidence"),
+                f"source/test failure evidence: inspect {len(tests)} distinct failed tests "
+                "in the linked job logs.",
+                tuple(sorted(failed_jobs[name])),
+                0,
+                (name, "test failure"),
+            )
+        )
+    for match in re.finditer(
+        r"^- (.+?) [0-9a-f]{40} (.+?): (\d+)/\d+ failed → "
+        r"(\d+)/\d+ passed; test step\(s\) (.+)$",
+        text,
+        re.M,
+    ):
+        workflow, name, left, right, steps = match.groups()
+        findings.append(
+            Finding(
+                stable_key("ci:retry", workflow, name, steps),
+                "Flaky-outcome candidate: compare failed and passed steps; not proof of flakiness.",
                 tuple(
                     f"https://github.com/{ORG}/spot64/actions/runs/{run}" for run in (left, right)
                 ),
+                0,
+                (name, "flaky"),
             )
         )
     return coverage, findings, partial
@@ -315,7 +478,12 @@ def reliability_report(text: str) -> tuple[list[str], list[Finding], bool]:
 def architecture_report(text: str) -> tuple[list[str], list[Finding], bool]:
     data = json.loads(text)
     coverage = [f"{key}: {value}" for key, value in data["coverage"].items()]
-    partial = any("unavailable" in value.lower() for value in data["coverage"].values())
+    partial = any(
+        "unavailable" in value.lower()
+        for key, value in data["coverage"].items()
+        if key not in {"CI reliability", "Live dependency advisories", "UI"}
+    )
+    coverage.append("UI, CI reliability and online advisories are separate evidence sources.")
     findings = []
     for group in ("new", "tracked", "unverified", "accepted"):
         for row in data[group]:
@@ -323,7 +491,12 @@ def architecture_report(text: str) -> tuple[list[str], list[Finding], bool]:
             fingerprint = str(row["id"])
             links = public_links(" ".join(row["open_issues"]))
             findings.append(
-                Finding(fingerprint, f"{group} ({row['priority']}): {fingerprint}", links)
+                Finding(
+                    fingerprint,
+                    f"{group} ({row['priority']}): {fingerprint}",
+                    links,
+                    known=group == "tracked",
+                )
             )
     return coverage, findings, partial
 
@@ -340,12 +513,19 @@ def site_report(campaign: Campaign, text: str, code: int) -> tuple[list[str], li
             # Do not republish arbitrary URLs or source text in diagnostic messages.
             stable = re.sub(r"\b[0-9a-f]{40}\b", "<revision>", line)
             stable = re.sub(r"\d{4}-\d{2}-\d{2}T[\d:.+-]+", "<time>", stable)
-            identity = hashlib.sha256(stable.encode()).hexdigest()[:16]
+            # Normalise release versions, as a recurring stale link is the same finding.
+            stable = re.sub(r"\bv\d+\.\d+\.\d+(?:-[\w.]+)?\b", "<version>", stable)
+            terms: tuple[str, ...] = ()
+            if campaign.id == "deployed-docs" and state in {"MISSED", "FAILED"}:
+                terms = ("pages", "schedule" if state == "MISSED" else "failed")
+            elif campaign.id == "release-links" and state == "INVALID_LINK":
+                terms = ("release", "invalid link")
             findings.append(
                 Finding(
-                    f"{campaign.id}:{identity}",
+                    stable_key(campaign.id, stable),
                     f"{state}: inspect the registered public check for this observation.",
                     public_links(detail),
+                    title_terms=terms,
                 )
             )
     if code == 1 and not findings:
@@ -365,20 +545,30 @@ def render_report(
     partial: bool,
     revision: str = "main",
 ) -> str:
-    unique = deduplicate(findings)
+    unique = sorted(deduplicate(findings), key=lambda f: (f.known, f.priority, f.fingerprint))
     lines = [
         f"# {campaign.id}",
         "",
         f"Scope: {campaign.scope}",
         "",
-        f"Coverage: {'partial' if partial else 'complete'}",
+        f"Coverage: {'partial' if partial else 'complete within registered scope'}",
         "",
     ]
     lines.extend(f"- {line}" for line in coverage)
-    lines += ["", f"Advisory findings: {len(unique)} (first {FINDING_LIMIT} shown).", ""]
+    shown = min(FINDING_LIMIT, len(unique))
+    lines += [
+        "",
+        f"Advisory findings: {len(unique)} ({sum(f.known for f in unique)} tracked); "
+        f"{shown} shown, {len(unique) - shown} omitted.",
+        "",
+    ]
     for finding in unique[:FINDING_LIMIT]:
+        issue_links = [link for link in finding.links if "/issues/" in link]
+        evidence = [link for link in finding.links if link not in issue_links]
+        tracking = "tracked; " if finding.known else ""
         lines.append(
-            f"- `{finding.fingerprint}`: {finding.detail[:400]} {' '.join(finding.links[:5])}"
+            f"- `{finding.fingerprint}`: {tracking}{finding.detail[:400]} "
+            f"{' '.join(issue_links[:3] + evidence[:5])}"
         )
     source = next(arg for arg in campaign.command or [] if arg.endswith(".py"))
     lines += [
@@ -425,6 +615,10 @@ def collect_public(campaign_id: str, checkout_root: Path, output: Path) -> int:
             coverage, findings, partial = site_report(campaign, result.stdout, result.returncode)
         else:
             raise ValueError("source report failed")
+        if campaign.id != "architecture-ui":
+            findings, tracking, tracking_partial = track_findings(findings, campaign.repo)
+            coverage.append(tracking)
+            partial |= tracking_partial
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError):
         output.write_text(
             f"# {campaign.id}\n\nCollection failed; rerun the registered command locally. "
@@ -472,12 +666,15 @@ def main() -> int:
         if args.private_schedule and (
             not args.include_private
             or not re.fullmatch(r"[\w.-]+/[\w.-]+\.ya?ml", args.private_schedule)
+            or args.private_schedule.split("/", 1)[0] in {".", ".."}
         ):
             parser.error("private schedule requires explicit local opt-in and repo/workflow.yml")
         status(args.include_private, args.private_schedule)
         return 0
     if args.command == "security":
-        if any(not re.fullmatch(r"[\w.-]+", repo) for repo in args.repositories):
+        if any(
+            not re.fullmatch(r"[\w.-]+", repo) or repo in {".", ".."} for repo in args.repositories
+        ):
             parser.error("provide repository names only")
         security(args.repositories)
         return 0

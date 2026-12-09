@@ -40,8 +40,10 @@ maintainer access; the briefing already records its last successful collection.
 uv run python -m scripts.advisory_campaigns status
 ```
 
-Status reads at most eight recent **scheduled** runs per workflow, including
-individual advisory job results (manual runs do not hide missed schedules).
+Status reads at most eight recent scheduled and eight manual runs per workflow,
+including individual advisory job results. Manual runs count towards last
+success but cannot hide a missed schedule. Failed job lookups qualify result
+coverage without erasing the observed workflow creation times.
 Cadence is measured from observed run creation, not an inferred cron dispatch:
 late means overdue, missed means overdue beyond grace. No observations or
 unavailable history are reported explicitly; older successes may be outside the
@@ -53,9 +55,16 @@ from a failed execution; neither blocks any PR. The repository token has
 read-only scope. Public Actions run/job metadata is readable anonymously; job
 logs can require additional access. Cross-repository token failures are reported
 as partial coverage, never retried using a PAT.
-Architecture/UI coverage is partial without separately supplied picture evidence
-(`health_report.py --visual-report PATH` or `--measurements PATH`); the reliability
-report describes its bounded run/log sample.
+Architecture/UI does not collect picture evidence unless supplied separately
+(`health_report.py --visual-report PATH` or `--measurements PATH`); reliability
+intentionally samples runs and logs. These planned exclusions are disclosed but
+do not mark collection as failed or incomplete within its registered scope.
+Unreadable requested logs, inaccessible source evidence or issue lookup are
+reported separately as partial coverage. CI findings preserve source classification,
+aggregate routine supersessions, and prioritise new actionable findings. CI and
+site reports consult up to 100 open issue rows in their source repository and match
+exact stable IDs or specific title evidence; architecture/UI keeps its producer's
+existing issue matching. No match is not proof that an issue does not exist.
 
 Private campaigns are deliberately registered by generic purpose, not by
 repository identity. Authorised maintainers may use `status --include-private`
