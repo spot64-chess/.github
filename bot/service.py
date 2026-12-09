@@ -14,6 +14,7 @@ from types import FrameType
 from typing import Any
 
 from .config import Config
+from .isolation import review_identity
 from .policy import Pull, decide, object_dict, objects
 from .proxy import Client
 from .queue import Job, Queue
@@ -23,8 +24,8 @@ from .review import (
     RateLimited,
     ReviewError,
     Worktrees,
+    build_receipt,
     comment,
-    complete_receipt,
     invoke,
     model_order,
     named_models,
@@ -69,7 +70,7 @@ class Worker:
             return
         if current.outside or not current.open or current.draft:
             self.queue.decision(job, ("outside, closed or draft",))
-            if current.auto_merge and not current.outside:
+            if current.auto_merge:
                 self.call(job, "disable")
             return
         obs = object_dict(self.call(job, "observations"))
@@ -116,7 +117,7 @@ class Worker:
     def review(self, job: Job) -> None:
         pr = self.require_current(job)
         self.queue.supersede(job.repo, job.number, job.head)
-        if pr.auto_merge and not pr.outside:
+        if pr.auto_merge:
             self.call(job, "disable")
         procedure = object_dict(self.client.call("procedure", "spot64-chess/.github"))
         if not procedure.get("text") or not re.fullmatch("[a-f0-9]{40}", str(procedure["commit"])):
@@ -151,6 +152,7 @@ class Worker:
                 "pr": raw,
                 "commits": commits,
                 "linked_issues": issues,
+                "receipt_issue_urls": sorted(linked),
                 "observations": obs,
             }
             prompt = review_prompt(pr, procedure, diff, context)
@@ -163,6 +165,9 @@ class Worker:
                         prompt,
                         lambda: self.cancelled(job),
                         outside=pr.outside,
+                        record=lambda out, err: self.queue.record_output(
+                            job, model, "review", out, err
+                        ),
                     )
                     result = parse_verdict(output)
                     break
@@ -172,21 +177,17 @@ class Worker:
                 raise RateLimited
             if not pr.outside and not result["checks_run"]:
                 raise ReviewError("trusted review missing probe results")
-            if (
-                not pr.outside
-                and linked
-                and result["verdict"] == "pass"
-                and complete_receipt(job, result, linked) is None
-            ):
-                raise ReviewError("linked acceptance criteria lack a complete receipt")
+            receipt, problems = build_receipt(
+                job, result, linked, outside=pr.outside, diff_chars=len(diff)
+            )
+            self.queue.receipt_problems(job, model, problems)
+            if problems:
+                raise ReviewError("Invalid receipt: " + "; ".join(problems))
             self.require_current(job)
             body = comment(
-                job, model, author_model, str(procedure["commit"]), result, linked, pr.outside
+                job, model, author_model, str(procedure["commit"]), result, receipt, pr.outside
             )
             url = str(self.call(job, "comment", body=body))
-            if pr.outside:
-                self.queue.decision(job, ("outside contributor: comment only",))
-                return
             state = "success" if result["verdict"] == "pass" else "failure"
             verdict_label = str(result["verdict"])
             if result["should_fix"]:
@@ -231,6 +232,9 @@ class Worker:
                         lambda: self.cancelled(job),
                         outside=False,
                         fix=True,
+                        record=lambda out, err: self.queue.record_output(
+                            job, models[-1], "fix", out, err
+                        ),
                     )
                     commit = self.worktrees.fix_commit(work, pr)
                     if commit:
@@ -261,17 +265,16 @@ class Worker:
                 )
                 return
             self.fail(job, "provider retry limit")
+        except ReviewError as exc:
+            self.fail(job, str(exc))
         except Exception as exc:
             self.fail(job, type(exc).__name__)
 
     def fail(self, job: Job, reason: str) -> None:
         if job.kind == "review":
             try:
-                pr = self.require_current(job)
-                if not pr.outside:
-                    self.call(
-                        job, "status", state="error", description="Review did not complete", url=""
-                    )
+                self.require_current(job)
+                self.call(job, "status", state="error", description=reason[:140], url="")
             except Exception:
                 log("error_status_unavailable", job=job.id)
         self.queue.finish(job, "error", reason)
@@ -295,7 +298,11 @@ class Worker:
                 log("job_finished", job=job.id)
 
 
-def webhook_handler(queue: Queue, config: Config, key: str) -> type[BaseHTTPRequestHandler]:
+def webhook_handler(
+    queue: Queue, config: Config, key: str, client: Client | None = None
+) -> type[BaseHTTPRequestHandler]:
+    sync_lock = threading.Lock()
+
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
             pass
@@ -318,9 +325,34 @@ def webhook_handler(queue: Queue, config: Config, key: str) -> type[BaseHTTPRequ
                 if not re.fullmatch(r"[A-Za-z0-9-]{1,128}", delivery) or not event:
                     self.send_error(400)
                     return
-                accepted = queue.ingest(
-                    delivery, event, object_dict(json.loads(body)), config.repositories
-                )
+                data = object_dict(json.loads(body))
+                repo = str(object_dict(data.get("repository", {})).get("full_name", ""))
+                if (
+                    event == "pull_request"
+                    and data.get("action") == "synchronize"
+                    and repo in config.repositories
+                ):
+                    # Do not enqueue a review until the exact new head has had
+                    # its existing auto-merge disabled. This path does not wait
+                    # for a worker and duplicate deliveries do not undo later reviews.
+                    with sync_lock:
+                        if queue.delivery_seen(delivery):
+                            accepted = False
+                        else:
+                            pr = object_dict(data["pull_request"])
+                            number = int(str(pr["number"]))
+                            head = str(object_dict(pr["head"])["sha"])
+                            try:
+                                if client is None:
+                                    raise RuntimeError("proxy client unavailable")
+                                client.call("disable", repo, number, head)
+                            except (OSError, RuntimeError):
+                                log("synchronize_disable_unavailable", delivery=delivery, repo=repo)
+                                self.send_error(503)
+                                return
+                            accepted = queue.ingest(delivery, event, data, config.repositories)
+                else:
+                    accepted = queue.ingest(delivery, event, data, config.repositories)
             except (ValueError, KeyError, TypeError):
                 self.send_error(400)
                 return
@@ -333,6 +365,7 @@ def webhook_handler(queue: Queue, config: Config, key: str) -> type[BaseHTTPRequ
 
 def serve(config: Config, webhook_secret: str, proxy_secret: str) -> None:
     queue = Queue(config.state / "queue.sqlite3")
+    review_identity(config)
     queue.recover()
     worker = Worker(config, queue, Client(config.proxy_port, proxy_secret))
     stop = worker.stop
@@ -352,7 +385,8 @@ def serve(config: Config, webhook_secret: str, proxy_secret: str) -> None:
         else None
     )
     with ThreadingHTTPServer(
-        ("127.0.0.1", config.webhook_port), webhook_handler(queue, config, webhook_secret)
+        ("127.0.0.1", config.webhook_port),
+        webhook_handler(queue, config, webhook_secret, worker.client),
     ) as server:
         try:
             server.serve_forever()

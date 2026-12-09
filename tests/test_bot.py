@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
+import pwd
 import subprocess
 import threading
 import time
@@ -15,12 +17,21 @@ from urllib.request import Request, urlopen
 
 import pytest
 
-from bot.config import Config, scrubbed_env
+from bot.config import Config, scrubbed_env, secret
 from bot.github import GitHub
+from bot.isolation import agent_command, review_identity
 from bot.policy import Pull, codeowners, decide
 from bot.proxy import Audit, Proxy, signature
-from bot.queue import Queue, route
-from bot.review import ReviewError, Worktrees, model_order, parse_verdict
+from bot.queue import Job, Queue, route
+from bot.review import (
+    RateLimited,
+    ReviewError,
+    Worktrees,
+    build_receipt,
+    invoke,
+    model_order,
+    parse_verdict,
+)
 from bot.service import Worker, webhook_handler, webhook_valid
 
 REPO = "spot64-chess/spot64"
@@ -116,17 +127,24 @@ def test_routes() -> None:
         assert route(name, {**value, "action": "requested"}) == []
 
 
-def verdict(state: str = "pass") -> str:
+def verdict(
+    state: str = "pass",
+    *,
+    outside: bool = False,
+    should_fix: bool = False,
+    receipt: object | None = None,
+    blocking: list[str] | None = None,
+) -> str:
     value: dict[str, object] = {
         "verdict": state,
-        "blocking": ["a defect"] if state == "blocking" else [],
-        "should_fix": [],
+        "blocking": (["a defect"] if state == "blocking" else []) if blocking is None else blocking,
+        "should_fix": ["answer this"] if should_fix else [],
         "issues_unmet": [],
         "suggestions": [],
         "checked_fine": [],
-        "checks_run": ["git diff: inspected"],
+        "checks_run": [] if outside else ["git diff: inspected"],
         "limitations": [],
-        "receipt": None,
+        "receipt": {"linked_issues": []} if receipt is None else receipt,
     }
     text = "```json\n" + json.dumps(value) + "\n```"
     return "\n".join(
@@ -150,6 +168,8 @@ def test_verdict_final_message_only() -> None:
         verdict().replace("assistant", "toolResult"),
         verdict().replace("pass", "accept"),
         verdict("blocking").replace("a defect", ""),
+        verdict(blocking=["unexpected"]),
+        verdict("blocking", blocking=[]),
     ):
         with pytest.raises(ReviewError):
             parse_verdict(bad)
@@ -213,7 +233,22 @@ def test_proxy_authentication_and_audit(tmp_path: Path) -> None:
     body = b"example"
     signed = signature("fake", now, nonce, body)
     assert not audit.authenticate("fake", now, nonce, "bad", body)
-    assert not audit.authenticate("fake", str(int(now) - 31), nonce, signed, body)
+    assert not audit.authenticate("wrong", now, nonce, signed, body)
+    assert not audit.authenticate("fake", now, nonce, signed, b"changed")
+    for offset in (-31, 31):
+        skew = str(int(now) + offset)
+        assert not audit.authenticate(
+            "fake", skew, nonce, signature("fake", skew, nonce, body), body
+        )
+    malformed = "bad-nonce"
+    assert not audit.authenticate(
+        "fake", now, malformed, signature("fake", now, malformed, body), body
+    )
+    near = str(int(now) - 29)
+    near_nonce = "2" * 32
+    assert audit.authenticate(
+        "fake", near, near_nonce, signature("fake", near, near_nonce, body), body
+    )
     assert audit.authenticate("fake", now, nonce, signed, body)
     assert not audit.authenticate("fake", now, nonce, signed, body)
     audit.record("comment", REPO, 1, HEAD, "success")
@@ -251,6 +286,13 @@ class FakeGitHub(GitHub):
         return "https://fake.invalid/comment"
 
     def request(self, method: str, path: str, data: object = None, *, token: str = "") -> object:
+        if "/statuses/" in path:
+            assert isinstance(data, dict)
+            self.obs.update(
+                review=data["state"] == "success",
+                review_state=data["state"],
+                should_fix_pending="; should-fix" in str(data["description"]),
+            )
         self.writes.append((path, data))
         return {"data": {"mutation": {}}}
 
@@ -306,15 +348,16 @@ def test_proxy_exact_status_and_merge_guards(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("fork,association", [(True, "OWNER"), (False, "CONTRIBUTOR")])
-def test_outsider_comment_only_at_proxy(tmp_path: Path, fork: bool, association: str) -> None:
+def test_outsider_read_only_status_at_proxy(tmp_path: Path, fork: bool, association: str) -> None:
     cfg = config(tmp_path)
     gh = FakeGitHub(cfg, raw(fork=fork, association=association))
     proxy = Proxy(cfg, gh, Audit(tmp_path / "audit"))
     proxy.execute(rpc("comment", body="review"))
-    for op in ("status", "enable", "disable", "owners", "push"):
+    proxy.execute(rpc("status", state="success", description="pass", url=""))
+    for op in ("enable", "owners", "push"):
         with pytest.raises(PermissionError):
             proxy.execute(rpc(op))
-    assert gh.writes == [("comment", "review")]
+    assert [op for op, _ in gh.writes] == ["comment", f"/repos/{REPO}/statuses/{HEAD}"]
 
 
 def test_fix_cap_and_model_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -348,6 +391,11 @@ class FakeClient:
             return {"commit": BASE, "text": "Review carefully."}
         if operation == "commits":
             return [{"commit": {"message": "test"}}]
+        if operation == "issue":
+            return {
+                "html_url": f"https://github.com/{repo}/issues/{number}",
+                "body": "Acceptance: sample contains two.",
+            }
         return self.proxy.execute(
             {"op": operation, "repo": repo, "number": number, "head": head, "args": args}
         )
@@ -380,7 +428,10 @@ def local_fixture(tmp_path: Path) -> tuple[str, str]:
     return base, head
 
 
-def test_offline_worker_rate_limit_fallback_and_exact_head(tmp_path: Path) -> None:
+def test_offline_worker_rate_limit_fallback_and_exact_head(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("bot.review.agent_command", lambda cfg, args: args)
     base, head = local_fixture(tmp_path)
     exe = tmp_path / "fake-omp"
     exe.write_text(
@@ -407,13 +458,16 @@ def test_offline_worker_rate_limit_fallback_and_exact_head(tmp_path: Path) -> No
     assert not (tmp_path / "worktrees" / f"spot64-1-{head}").exists()
 
 
-def test_outside_worker_runs_without_tools_and_posts_only_comment(tmp_path: Path) -> None:
+def test_outside_worker_runs_without_tools_and_posts_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("bot.review.agent_command", lambda cfg, args: args)
     base, head = local_fixture(tmp_path)
     exe = tmp_path / "fake-omp"
     exe.write_text(
         "#!/usr/bin/env python3\nimport sys\nassert '--tools' not in sys.argv\n"
         + "print("
-        + repr(verdict())
+        + repr(verdict(outside=True))
         + ")\n"
     )
     exe.chmod(0o700)
@@ -427,8 +481,9 @@ def test_outside_worker_runs_without_tools_and_posts_only_comment(tmp_path: Path
     assert job
     Worker(cfg, queue, FakeClient(gh, cfg, head)).run_job(job)  # type: ignore[arg-type]
     assert not queue.status()["failures"]
-    assert len(gh.writes) == 1 and gh.writes[0][0] == "comment"
-    assert "Comment-only" in str(gh.writes[0][1])
+    assert [op for op, _ in gh.writes] == ["comment", f"/repos/{REPO}/statuses/{head}"]
+    assert "Read-only" in str(gh.writes[0][1])
+    assert isinstance(gh.writes[1][1], dict) and gh.writes[1][1]["state"] == "success"
 
 
 def test_http_webhook_rejects_unsigned_and_deduplicates(tmp_path: Path) -> None:
@@ -525,10 +580,11 @@ def test_github_observations_bind_gate_review_and_codeowners_to_head(tmp_path: P
             self.creator = self.config.app_login
             self.description = "pass"
             self.filename = "src/module.py"
+            self.previous = "docs/old.md"
 
         def get(self, repo: str, suffix: str) -> object:
             if suffix.startswith("pulls/1/files"):
-                return [{"filename": self.filename, "previous_filename": "docs/old.md"}]
+                return [{"filename": self.filename, "previous_filename": self.previous}]
             if suffix.startswith(f"commits/{HEAD}/check-runs"):
                 return {
                     "check_runs": [
@@ -567,3 +623,286 @@ def test_github_observations_bind_gate_review_and_codeowners_to_head(tmp_path: P
     gh.filename = "protected/test.py"
     owned = gh.observations(pr, raw())
     assert owned["owned"] and owned["owners"] == ["@Tom"]
+    gh.filename = "src/module.py"
+    gh.previous = "protected/old.py"
+    assert gh.observations(pr, raw())["owned"]
+    with pytest.raises(ValueError, match="incomplete changed-file inventory"):
+        gh.observations(pr, {**raw(), "changed_files": 2})
+
+
+def test_reviewer_identity_and_private_secret_fail_closed(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    with pytest.raises(RuntimeError, match="separate review_user"):
+        agent_command(cfg, ["omp"])
+    same = pwd.getpwuid(os.geteuid())
+    with pytest.raises(RuntimeError, match="separate unprivileged"):
+        review_identity(replace(cfg, review_user=same.pw_name, workspace=tmp_path))
+    path = tmp_path / "SYNTHETIC_SECRET"
+    path.write_text("fixture-only")
+    path.chmod(0o600)
+    assert secret(path.name, tmp_path) == "fixture-only"
+    path.chmod(0o644)
+    with pytest.raises(RuntimeError, match="owner-private"):
+        secret(path.name, tmp_path)
+    link = tmp_path / "link"
+    link.symlink_to(path)
+    with pytest.raises(RuntimeError):
+        secret(link.name, tmp_path)
+
+
+def test_rate_limit_ignores_diff_and_tool_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("bot.review.agent_command", lambda cfg, args: args)
+    exe = tmp_path / "fake-omp"
+
+    def output(event: dict[str, object]) -> None:
+        exe.write_text("#!/usr/bin/env python3\nprint(" + repr(json.dumps(event)) + ")\n")
+        exe.chmod(0o700)
+
+    cfg = replace(config(tmp_path), omp=str(exe))
+    output(
+        {
+            "type": "message_end",
+            "message": {
+                "role": "toolResult",
+                "content": [{"type": "text", "text": "PR diff mentions 429 rate limit"}],
+            },
+        }
+    )
+    with pytest.raises(ReviewError, match="missing final assistant verdict"):
+        invoke(cfg, cfg.models[0], tmp_path, "fake diff: 429", lambda: False, outside=False)
+    output(
+        {
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "stopReason": "error",
+                "errorMessage": "429 quota exceeded",
+            },
+        }
+    )
+    with pytest.raises(RateLimited):
+        invoke(cfg, cfg.models[0], tmp_path, "fixture", lambda: False, outside=False)
+
+
+def test_proxy_rejects_invalid_write_fields_and_closed_or_draft(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    gh = FakeGitHub(cfg, raw())
+    proxy = Proxy(cfg, gh, Audit(tmp_path / "audit"))
+    with pytest.raises(PermissionError, match="invalid status state"):
+        proxy.execute(rpc("status", state="arbitrary", description="test", url=""))
+    with pytest.raises(PermissionError, match="no CODEOWNERS paths"):
+        proxy.execute(rpc("owners"))
+    for change in ({"draft": True}, {"state": "closed"}):
+        gh.pr = {**raw(), **change}
+        with pytest.raises(PermissionError, match="not open and ready"):
+            proxy.execute(rpc("comment", body="must not post"))
+    gh.pr = raw("x" * 40)
+    with pytest.raises(PermissionError, match="invalid reviewed head"):
+        proxy.execute({**rpc("comment", body="must not post"), "head": "x" * 40})
+    assert not gh.writes
+
+
+def test_synchronize_disables_before_review_can_be_claimed(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    queue = Queue(tmp_path / "queue")
+    queue.ingest("old", "pull_request", event(OLD), cfg.repositories)
+    old_job = queue.claim()
+    assert old_job and old_job.head == OLD
+    gh = FakeGitHub(cfg, {**raw(), "auto_merge": {"enabled": True}})
+
+    class ImmediateClient(FakeClient):
+        fail = False
+
+        def call(
+            self, operation: str, repo: str, number: int = 0, head: str = "", **args: object
+        ) -> object:
+            if operation == "disable":
+                assert queue.claim() is None
+                if self.fail:
+                    raise OSError("fixture proxy unavailable")
+            return super().call(operation, repo, number, head, **args)
+
+    client = ImmediateClient(gh, cfg, HEAD)
+    server = ThreadingHTTPServer(
+        ("127.0.0.1", 0),
+        webhook_handler(queue, cfg, "key", client),  # type: ignore[arg-type]
+    )
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        payload = json.dumps(event(HEAD, "synchronize", before=OLD)).encode()
+        sig = "sha256=" + hmac.new(b"key", payload, hashlib.sha256).hexdigest()
+
+        def send() -> int:
+            request = Request(
+                f"http://127.0.0.1:{server.server_port}/webhook/github",
+                data=payload,
+                headers={
+                    "X-GitHub-Delivery": "sync",
+                    "X-GitHub-Event": "pull_request",
+                    "X-Hub-Signature-256": sig,
+                },
+            )
+            try:
+                with urlopen(request, timeout=3) as response:
+                    return int(response.status)
+            except HTTPError as exc:
+                return exc.code
+
+        client.fail = True
+        assert send() == 503 and not queue.delivery_seen("sync")
+        client.fail = False
+        assert send() == 202
+        assert len(gh.writes) == 1 and gh.writes[0][0] == "/graphql"
+        assert "disablePullRequestAutoMerge" in str(gh.writes[0][1])
+        assert queue.cancelled(old_job)
+        assert send() == 200 and len(gh.writes) == 1
+        new = queue.claim()
+        assert new and new.head == HEAD
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2)
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_worker_receipt_diagnostics_and_should_fix_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, valid: bool
+) -> None:
+    monkeypatch.setattr("bot.review.agent_command", lambda cfg, args: args)
+    base, head = local_fixture(tmp_path)
+    mapping: dict[str, object] = {
+        "linked_issues": [
+            {
+                "index": 1,
+                "criteria": [
+                    {
+                        "criterion": "sample contains two",
+                        "outcome": "met",
+                        "evidence": ["check-1" if valid else "missing"],
+                    }
+                ],
+            }
+        ]
+    }
+    transcript = verdict(should_fix=True, receipt=mapping)
+    exe = tmp_path / "fake-omp"
+    exe.write_text("#!/usr/bin/env python3\nprint(" + repr(transcript) + ")\n")
+    exe.chmod(0o700)
+    cfg = replace(config(tmp_path), omp=str(exe))
+    item = raw(head)
+    item["base"] = {"ref": "main", "sha": base}
+    item["body"] = "Closes #1"
+    gh = FakeGitHub(cfg, item)
+    queue = Queue(tmp_path / "queue")
+    queue.ingest("delivery", "pull_request", event(head), cfg.repositories)
+    job = queue.claim()
+    assert job
+    Worker(cfg, queue, FakeClient(gh, cfg, head)).run_job(job)  # type: ignore[arg-type]
+    report = queue.status()
+    attempts = report["transcripts"]
+    assert isinstance(attempts, list) and len(attempts) == 1
+    assert Path(attempts[0]["stdout_path"]).read_text().strip() == transcript
+    statuses = [data for path, data in gh.writes if path.endswith("/statuses/" + head)]
+    assert len(statuses) == 1 and isinstance(statuses[0], dict)
+    if valid:
+        assert statuses[0]["state"] == "success"
+        assert "; should-fix" in statuses[0]["description"]
+        assert not attempts[0]["receipt_problems"] and not report["failures"]
+        assert any("Review receipt" in str(data) for op, data in gh.writes if op == "comment")
+    else:
+        assert statuses[0]["state"] == "error"
+        assert "evidence reference missing" in statuses[0]["description"]
+        assert any("evidence reference missing" in p for p in attempts[0]["receipt_problems"])
+        assert report["failures"]
+    assert not any(op == "/graphql" for op, _ in gh.writes)
+
+
+def test_receipt_controller_binds_identity_and_linked_url() -> None:
+    job = Job(1, REPO, 1, HEAD, "review", 1)
+    result = parse_verdict(
+        verdict(
+            receipt={
+                "linked_issues": [
+                    {
+                        "index": 1,
+                        "criteria": [
+                            {"criterion": "test", "outcome": "met", "evidence": ["check-1"]}
+                        ],
+                    }
+                ]
+            }
+        )
+    )
+    url = f"https://github.com/{REPO}/issues/8"
+    receipt, problems = build_receipt(job, result, {url}, outside=False, diff_chars=20)
+    assert not problems and receipt["repository"] == REPO and receipt["reviewed_head"] == HEAD
+    assert receipt["linked_issues"] == [
+        {"url": url, "criteria": [{"criterion": "test", "outcome": "met", "evidence": ["check-1"]}]}
+    ]
+
+
+def test_push_guard_variants_and_bad_commit_evidence(tmp_path: Path) -> None:
+    base, head = local_fixture(tmp_path)
+    cfg = replace(config(tmp_path), fix_enabled=True)
+    item = raw(head)
+    item["base"] = {"ref": "main", "sha": base}
+    gh = FakeGitHub(cfg, item)
+    obs: dict[str, object] = {"owned": False, "review_state": "failure"}
+    pr = Pull.from_api(REPO, item)
+    proxy = Proxy(cfg, gh, Audit(tmp_path / "audit"))
+    for variant in (
+        replace(pr, head_repo="fork/x"),
+        replace(pr, author="not-trusted"),
+        replace(pr, base="release/1"),
+        replace(pr, branch="main"),
+        replace(pr, branch="release/1"),
+        replace(pr, branch="bad branch"),
+    ):
+        with pytest.raises(PermissionError, match="fix push not allowed"):
+            proxy.push(variant, OLD, obs)
+    for observations in ({**obs, "owned": True}, {**obs, "review_state": "success"}):
+        with pytest.raises(PermissionError, match="fix push not allowed"):
+            proxy.push(pr, OLD, observations)
+    with pytest.raises(PermissionError, match="fix push not allowed"):
+        Proxy(replace(cfg, fix_enabled=False), gh, proxy.audit).push(pr, OLD, obs)
+    with pytest.raises(PermissionError, match="fix push not allowed"):
+        Proxy(replace(cfg, agents=frozenset()), gh, proxy.audit).push(pr, OLD, obs)
+    trees = Worktrees(cfg)
+    with trees.checkout(pr) as work:
+        bundle = Path(str(work) + ".bundle")
+        (work / "sample").write_text("fix\n")
+        trees.git(work, "add", "sample")
+        tree = trees.git(work, "write-tree").strip()
+        for parent, message, expected in (
+            (head, "unsigned", "fix missing DCO sign-off"),
+            (
+                base,
+                "wrong parent\n\nSigned-off-by: Fixture <fixture@example.invalid>",
+                "fix must be one commit directly on reviewed head",
+            ),
+        ):
+            commit = trees.git(
+                work,
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+                "commit-tree",
+                tree,
+                "-p",
+                parent,
+                "-m",
+                message,
+            ).strip()
+            trees.git(work, "update-ref", "refs/heads/candidate", commit)
+            bundle.unlink(missing_ok=True)
+            trees.git(work, "bundle", "create", str(bundle), f"{parent}..refs/heads/candidate")
+            # The proxy fetches the named HEAD from a thin bundle.
+            trees.git(work, "update-ref", "HEAD", commit)
+            bundle.unlink()
+            trees.git(work, "bundle", "create", str(bundle), f"{parent}..HEAD")
+            with pytest.raises(PermissionError, match=expected):
+                proxy.push(pr, commit, obs)

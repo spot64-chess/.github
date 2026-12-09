@@ -3,12 +3,14 @@ repositories = ["spot64-chess/.github", "spot64-chess/spot64", "spot64-chess/web
 trusted_authors = ["Mathews-Tom", "sydches"] # add verified agent logins here
 agent_authors = [] # add verified agent logins here too; never infer from association alone
 models = ["anthropic/claude-opus-5-5", "openai-codex/gpt-6.2-sol"]
-state = "~/.local/state/spot64bot"
-# Set to an absolute directory owned only by the proxy OS account.
+# The three private accounts have separate homes/state; share only public worktrees.
+state = "/ABSOLUTE/SERVE-STATE"
 proxy_state = "/ABSOLUTE/PROXY-STATE"
-agent_home = "~/.local/share/spot64bot/agent-home"
-# Absolute path recommended for launchd.
-omp = "omp"
+review_user = "_spot64review"
+agent_home = "/ABSOLUTE/REVIEW-HOME"
+workspace = "/ABSOLUTE/SHARED-WORKSPACE"
+# Resolved, root-owned executable; must match the narrow sudoers command.
+omp = "/ABSOLUTE/OMP-BIN/omp"
 omp_profile = "spot64bot"
 webhook_port = 8765
 proxy_port = 8766

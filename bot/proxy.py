@@ -149,9 +149,13 @@ class Proxy:
         self.audit.record(op, repo, number, head, "attempt")
         try:
             if pr.head != head:
+                if op == "disable":
+                    # A late synchronize event must not disable the newer head.
+                    self.audit.record(op, repo, number, head, "stale")
+                    return None
                 raise PermissionError("head changed")
-            if pr.outside and op != "comment":
-                raise PermissionError("outside contributor: comment only")
+            if pr.outside and op not in ("comment", "status", "disable"):
+                raise PermissionError("outside contributor: read-only review; no merge or fix")
             if op == "disable":
                 if pr.auto_merge:
                     self.github.auto_merge(pr, False)
@@ -229,7 +233,9 @@ class Proxy:
             or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_./-]*", pr.branch)
         ):
             raise PermissionError("fix push not allowed")
-        work = self.config.state / "worktrees" / f"{pr.repo.split('/')[1]}-{pr.number}-{pr.head}"
+        work = (
+            self.config.work_root / "worktrees" / f"{pr.repo.split('/')[1]}-{pr.number}-{pr.head}"
+        )
         # Import objects into a fresh trusted bare repository. Never pass credentials
         # to a worktree's local Git config, hooks or remote definitions.
         # Copy the thin bundle into proxy-owned storage; never execute upload-pack

@@ -17,6 +17,7 @@ from pathlib import Path
 from scripts.review_receipt import inspect_receipt, unique_object
 
 from .config import Config, scrubbed_env
+from .isolation import agent_command, review_identity, share_worktree, shared_directory
 from .policy import Pull, object_dict, objects
 from .queue import Job
 
@@ -105,6 +106,30 @@ def model_order(models: tuple[str, ...], author_text: str) -> tuple[str, ...]:
     return tuple(sorted(models, key=lambda model: model in used))
 
 
+def provider_limited(output: str, stderr: str) -> bool:
+    if RATE_LIMIT.search(stderr):
+        return True
+    for line in output.splitlines():
+        try:
+            event = object_dict(json.loads(line))
+        except (ValueError, TypeError):
+            continue
+        if event.get("type") in ("agent_end", "agent_error", "error"):
+            details = event
+        elif event.get("type") == "message_end" and isinstance(event.get("message"), dict):
+            details = object_dict(event["message"])
+            if details.get("role") != "assistant" or details.get("stopReason") != "error":
+                continue
+        else:
+            continue
+        if any(
+            RATE_LIMIT.search(str(details.get(key, "")))
+            for key in ("error", "errorMessage", "errorStatus", "statusCode")
+        ):
+            return True
+    return False
+
+
 def invoke(
     config: Config,
     model: str,
@@ -114,6 +139,7 @@ def invoke(
     *,
     outside: bool,
     fix: bool = False,
+    record: Callable[[str, str], None] | None = None,
 ) -> str:
     if cancelled():
         raise Cancelled
@@ -145,12 +171,25 @@ def invoke(
     if not outside:
         args += ["--tools", tools, "--auto-approve"]
     # Feed a file outside the worktree rather than putting untrusted text in argv.
-    with tempfile.TemporaryDirectory(dir=config.state) as temp:
-        file = Path(temp) / "request.md"
+    # The prompt is public evidence in the shared workspace, never private state.
+    request_root = config.work_root
+    group = None
+    if config.workspace is not None:
+        group = review_identity(config).pw_gid
+        request_root = config.work_root / "requests"
+        shared_directory(request_root, group)
+    with tempfile.TemporaryDirectory(dir=request_root) as temp:
+        directory = Path(temp)
+        file = directory / "request.md"
         file.write_text(prompt)
+        if group is not None:
+            os.chown(directory, -1, group)
+            directory.chmod(0o750)
+            os.chown(file, -1, group)
+            file.chmod(0o640)
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
             proc = subprocess.Popen(
-                [*args, "@" + str(file)],
+                agent_command(config, [*args, "@" + str(file)]),
                 cwd=work,
                 env=scrubbed_env(config.agent_home),
                 stdout=out,
@@ -180,22 +219,24 @@ def invoke(
                         os.killpg(proc.pid, signal.SIGTERM)
                     except ProcessLookupError:
                         pass
-            out.seek(0)
-            err.seek(0)
-            raw_output = out.read(20_000_001)
-            if len(raw_output) > 20_000_000:
+                out.seek(0)
+                err.seek(0)
+                raw_output = out.read(20_000_001)
+                errors = err.read(1_000_001).decode(errors="replace")
+                output = raw_output.decode(errors="replace")
+                if record is not None:
+                    record(output, errors)
+            if len(raw_output) > 20_000_000 or len(errors) > 1_000_000:
                 raise ReviewError("session output limit")
-            output = raw_output.decode(errors="replace")
-            errors = err.read(1_000_000).decode(errors="replace")
             if proc.returncode:
-                if RATE_LIMIT.search(errors) or RATE_LIMIT.search(output):
+                if provider_limited(output, errors):
                     raise RateLimited
                 raise ReviewError("OMP returned nonzero")
             if not fix:
                 try:
                     parse_verdict(output)
                 except ReviewError:
-                    if RATE_LIMIT.search(errors) or RATE_LIMIT.search(output):
+                    if provider_limited(output, errors):
                         raise RateLimited from None
                     raise
             return output
@@ -207,8 +248,11 @@ class Worktrees:
         self.locks: dict[str, threading.Lock] = {
             repo: threading.Lock() for repo in config.repositories
         }
+        self.gitdirs: dict[Path, Path] = {}
 
     def git(self, cwd: Path, *args: str) -> str:
+        gitdir = self.gitdirs.get(cwd)
+        metadata = [] if gitdir is None else [f"--git-dir={gitdir}", f"--work-tree={cwd}"]
         result = subprocess.run(
             [
                 "git",
@@ -218,6 +262,7 @@ class Worktrees:
                 "core.fsmonitor=false",
                 "-C",
                 str(cwd),
+                *metadata,
                 *args,
             ],
             env=scrubbed_env(self.config.agent_home),
@@ -226,16 +271,25 @@ class Worktrees:
             timeout=90,
             check=True,
             text=True,
+            umask=0o027 if self.config.workspace is not None else 0o077,
         )
         return result.stdout
 
     @contextmanager
     def checkout(self, pr: Pull) -> Iterator[Path]:
         name = pr.repo.split("/")[1]
-        mirror = self.config.state / "mirrors" / f"{name}.git"
-        work = self.config.state / "worktrees" / f"{name}-{pr.number}-{pr.head}"
+        root = self.config.work_root
+        group = None
+        if self.config.workspace is not None:
+            group = review_identity(self.config).pw_gid
+            for name_part in ("mirrors", "worktrees"):
+                shared_directory(root / name_part, group)
+        mirror = root / "mirrors" / f"{name}.git"
+        work = root / "worktrees" / f"{name}-{pr.number}-{pr.head}"
         with self.locks[pr.repo]:
             mirror.mkdir(parents=True, exist_ok=True)
+            if group is not None:
+                shared_directory(mirror, group)
             if not (mirror / "HEAD").exists():
                 self.git(mirror, "init", "--bare")
             url = self.config.git_origin.rstrip("/") + "/" + pr.repo + ".git"
@@ -246,11 +300,17 @@ class Worktrees:
             if work.exists():
                 self.git(mirror, "worktree", "remove", "--force", str(work))
             self.git(mirror, "worktree", "add", "--detach", str(work), pr.head)
+            # Resolve this while the worktree is still controller-owned. Subsequent
+            # Git commands ignore any .git pointer the unprivileged agent changes.
+            self.gitdirs[work] = Path(self.git(work, "rev-parse", "--absolute-git-dir").strip())
+            if group is not None:
+                share_worktree(work, group)
         try:
             yield work
         finally:
             Path(str(work) + ".bundle").unlink(missing_ok=True)
             with self.locks[pr.repo]:
+                self.gitdirs.pop(work, None)
                 self.git(mirror, "worktree", "remove", "--force", str(work))
 
     def diff(self, pr: Pull, work: Path) -> str:
@@ -299,7 +359,7 @@ def review_prompt(
                 "number": pr.number,
                 "head": pr.head,
                 "base": pr.base_sha,
-                "outside_comment_only": pr.outside,
+                "outside_read_only": pr.outside,
                 "procedure": procedure,
                 "context": context,
             },
@@ -310,42 +370,69 @@ def review_prompt(
     )
 
 
-def complete_receipt(job: Job, result: dict[str, object], linked: set[str]) -> object:
-    receipt = result["receipt"]
-    if receipt is None and not linked:
-        checks = result["checks_run"]
-        assert isinstance(checks, list)
-        commands = []
+def build_receipt(
+    job: Job, result: dict[str, object], linked: set[str], *, outside: bool, diff_chars: int
+) -> tuple[dict[str, object], list[str]]:
+    """Bind identity and command evidence in the controller, not the model."""
+    problems: list[str] = []
+    commands = [
+        {
+            "id": "controller-diff",
+            "command": "git diff --no-ext-diff --no-textconv base...head",
+            "state": "observed",
+            "result": f"Controller captured {diff_chars} characters of pinned diff.",
+        }
+    ]
+    checks = result["checks_run"]
+    assert isinstance(checks, list)
+    if outside and checks:
+        problems.append("checks_run: outside review cannot claim executable checks")
+    if not outside:
         for index, check in enumerate(checks):
             command, separator, outcome = str(check).partition(": ")
-            if separator and command.strip() and outcome.strip():
-                commands.append(
-                    {
-                        "id": f"check-{index + 1}",
-                        "command": command,
-                        "state": "observed",
-                        "result": outcome,
-                    }
-                )
-        receipt = {
-            "schema_version": 1,
-            "repository": job.repo,
-            "reviewed_head": job.head,
-            "verdict": result["verdict"],
-            "linked_issues": [],
-            "commands": commands,
-            "ci": [],
-            "artifacts": [],
-            "limitations": result["limitations"],
-        }
-    if receipt is None:
-        return None
+            if not separator or not command.strip() or not outcome.strip():
+                problems.append(f"checks_run[{index}]: expected command: observed result")
+                continue
+            commands.append(
+                {
+                    "id": f"check-{index + 1}",
+                    "command": " ".join(command.split()),
+                    "state": "observed",
+                    "result": " ".join(outcome.split()),
+                }
+            )
+    issues: list[dict[str, object]] = []
+    urls = sorted(linked)
+    payload = result["receipt"]
+    if not isinstance(payload, dict) or set(payload) != {"linked_issues"}:
+        problems.append("receipt: expected only linked_issues")
+    elif not isinstance(payload["linked_issues"], list):
+        problems.append("receipt.linked_issues: expected array")
+    else:
+        for index, item in enumerate(payload["linked_issues"]):
+            if not isinstance(item, dict) or set(item) != {"index", "criteria"}:
+                problems.append(f"receipt.linked_issues[{index}]: expected index and criteria")
+                continue
+            position = item["index"]
+            if type(position) is not int or not 1 <= position <= len(urls):
+                problems.append(f"receipt.linked_issues[{index}]: invalid issue index")
+                continue
+            issues.append({"url": urls[position - 1], "criteria": item["criteria"]})
+    limitations = result["limitations"]
+    assert isinstance(limitations, list)
+    receipt: dict[str, object] = {
+        "schema_version": 1,
+        "repository": job.repo,
+        "reviewed_head": job.head,
+        "verdict": result["verdict"],
+        "linked_issues": issues,
+        "commands": commands,
+        "ci": [],
+        "artifacts": [],
+        "limitations": [" ".join(str(s).split()) for s in limitations],
+    }
     inspection = inspect_receipt(receipt, repository=job.repo, head=job.head, linked_issues=linked)
-    return (
-        receipt
-        if inspection.complete and inspection.reported_verdict == result["verdict"]
-        else None
-    )
+    return receipt, problems + inspection.problems
 
 
 def comment(
@@ -354,7 +441,7 @@ def comment(
     author_model: str,
     procedure: str,
     result: dict[str, object],
-    linked: set[str],
+    receipt: dict[str, object],
     outside: bool,
 ) -> str:
     parts = ["## Review under spot64-chess/.github review-procedure.md"]
@@ -386,15 +473,11 @@ def comment(
         f"Reviewer: Spot64Bot, {model}; author model: {author_model}; fresh session: yes",
     ]
     if outside:
-        parts.append("Comment-only outside-contributor review; no status or auto-merge.")
-    receipt = None if outside else complete_receipt(job, result, linked)
-    if receipt is not None:
-        parts += [
-            "### Review receipt",
-            "```json\n"
-            + json.dumps(receipt, ensure_ascii=True, indent=2).replace("@", "\\u0040")
-            + "\n```",
-        ]
-    else:
-        parts.append("No complete companion receipt was available.")
+        parts.append("Read-only outside-contributor review: no code execution or auto-merge.")
+    parts += [
+        "### Review receipt",
+        "```json\n"
+        + json.dumps(receipt, ensure_ascii=True, indent=2).replace("@", "\\u0040")
+        + "\n```",
+    ]
     return "\n\n".join(parts)

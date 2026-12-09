@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import re
-import subprocess
+import stat
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,6 +34,12 @@ class Config:
     fix_enabled: bool
     profile: str
     proxy_state: Path | None = None
+    review_user: str = ""
+    workspace: Path | None = None
+
+    @property
+    def work_root(self) -> Path:
+        return self.workspace or self.state
 
     @property
     def audit_path(self) -> Path:
@@ -84,23 +90,30 @@ class Config:
             bool(object_dict(data.get("fix_rounds", {})).get("enabled", False)),
             str(data.get("omp_profile", "spot64bot")),
             Path(data["proxy_state"]).expanduser().resolve() if "proxy_state" in data else None,
+            str(data.get("review_user", "")),
+            Path(data["workspace"]).expanduser().resolve() if "workspace" in data else None,
         )
 
 
-def secret(name: str) -> str:
-    value = os.environ.get(name)
-    if value:
-        return value
-    result = subprocess.run(
-        ["security", "find-generic-password", "-s", name, "-w"],
-        capture_output=True,
-        text=True,
-        timeout=10,
-        check=False,
-    )
-    if result.returncode or not result.stdout.strip():
-        raise RuntimeError(f"missing secret {name}")
-    return result.stdout.strip()
+def secret(name: str, directory: Path) -> str:
+    """Load only an owner-private file; no secret in argv, environment or login Keychain."""
+    path = directory / name
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "r") as stream:
+            info = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) & 0o077
+            ):
+                raise RuntimeError(f"{name}: expected an owner-private regular file")
+            value = stream.read(16_385).strip()
+    except OSError as exc:
+        raise RuntimeError(f"missing or unreadable secret {name}") from exc
+    if not value or len(value) > 16_384:
+        raise RuntimeError(f"invalid secret {name}")
+    return value
 
 
 def scrubbed_env(home: Path) -> dict[str, str]:

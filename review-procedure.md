@@ -16,7 +16,7 @@ Any machine can run the review, the author's own included, under these condition
 - **A different model where one is available.** Record the authoring and reviewing models in the review.
 - **The reviewer never pushes to the pull request.** Fixes belong to the author.
 
-A Spot64Bot review run as a fresh session under this procedure counts as the independent review. Its comment names the reviewing model. Outside contributors get a comment-only review.
+A Spot64Bot review run as a fresh session under this procedure counts as the independent review. Its comment names the reviewing model. It reviews outside and fork contributions without running their code, records the limitations and sets the status for the reviewed head. Only a maintainer merges those contributions, by hand.
 
 Tom's reviews follow the same procedure.
 

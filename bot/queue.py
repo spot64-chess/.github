@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import time
@@ -72,6 +73,10 @@ class Queue:
                     PRIMARY KEY(repo,number,head));
                 CREATE TABLE IF NOT EXISTS decisions(id INTEGER PRIMARY KEY, repo TEXT,
                     number INTEGER, head TEXT, reasons TEXT, created REAL);
+                CREATE TABLE IF NOT EXISTS transcripts(
+                    job_id INTEGER, attempt INTEGER, model TEXT, phase TEXT,
+                    stdout_path TEXT, stderr_path TEXT, receipt_problems TEXT NOT NULL DEFAULT '[]',
+                    PRIMARY KEY(job_id,attempt,model,phase));
             """)
 
     @contextmanager
@@ -87,6 +92,38 @@ class Queue:
     def recover(self) -> None:
         with self.connect() as db:
             db.execute("UPDATE jobs SET state='queued' WHERE state='running'")
+
+    def delivery_seen(self, delivery: str) -> bool:
+        with self.connect() as db:
+            return (
+                db.execute("SELECT 1 FROM deliveries WHERE id=?", (delivery,)).fetchone()
+                is not None
+            )
+
+    def record_output(self, job: Job, model: str, phase: str, stdout: str, stderr: str) -> None:
+        root = self.path.parent / "transcripts"
+        root.mkdir(mode=0o700, exist_ok=True)
+        key = hashlib.sha256(model.encode()).hexdigest()[:12]
+        stem = f"{job.id}-{job.attempts}-{phase}-{key}"
+        output, error = root / f"{stem}.jsonl", root / f"{stem}.stderr"
+        for path, text in ((output, stdout), (error, stderr)):
+            path.write_text(text)
+            path.chmod(0o600)
+        with self.connect() as db:
+            db.execute(
+                "INSERT OR REPLACE INTO transcripts"
+                "(job_id,attempt,model,phase,stdout_path,stderr_path)"
+                " VALUES(?,?,?,?,?,?)",
+                (job.id, job.attempts, model, phase, str(output), str(error)),
+            )
+
+    def receipt_problems(self, job: Job, model: str, problems: list[str]) -> None:
+        with self.connect() as db:
+            db.execute(
+                "UPDATE transcripts SET receipt_problems=? "
+                "WHERE job_id=? AND attempt=? AND model=? AND phase='review'",
+                (json.dumps(problems), job.id, job.attempts, model),
+            )
 
     def ingest(
         self,
@@ -242,6 +279,14 @@ class Queue:
                     dict(row)
                     for row in db.execute(
                         "SELECT * FROM jobs WHERE state='error' ORDER BY id DESC LIMIT 20"
+                    )
+                ],
+                "transcripts": [
+                    {**dict(row), "receipt_problems": json.loads(row["receipt_problems"])}
+                    for row in db.execute(
+                        "SELECT * FROM transcripts WHERE job_id IN "
+                        "(SELECT id FROM jobs ORDER BY id DESC LIMIT 20) "
+                        "ORDER BY job_id DESC,attempt DESC"
                     )
                 ],
                 "decisions": [
