@@ -10,4 +10,4 @@
 | [website](https://github.com/spot64-chess/website) | The [Spot64 website](https://spot64-chess.github.io/website/) and its documentation site |
 | [.github](https://github.com/spot64-chess/.github) | Governance, the contribution workflow, the review procedure and the coordination tool |
 
-Spot64 is licensed under the GNU General Public License v3.0. To take part, read [Contributing](https://github.com/spot64-chess/.github/blob/main/CONTRIBUTING.md) and [Governance](https://github.com/spot64-chess/.github/blob/main/GOVERNANCE.md); to report a vulnerability privately, see the [Security Policy](https://github.com/spot64-chess/.github/blob/main/SECURITY.md).
+Spot64 is licensed under the GNU General Public License v3.0. To take part, start with the [first contribution guide](https://github.com/spot64-chess/.github/blob/main/contributor-guide.md) and read [Governance](https://github.com/spot64-chess/.github/blob/main/GOVERNANCE.md); to report a vulnerability privately, see the [Security Policy](https://github.com/spot64-chess/.github/blob/main/SECURITY.md).

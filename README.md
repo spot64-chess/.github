@@ -2,6 +2,23 @@
 
 The organisation's [contribution rules](CONTRIBUTING.md) and [review procedure](review-procedure.md) remain authoritative.
 
+New contributors: start with the [first contribution guide](contributor-guide.md).
+
+## Contributor triage (maintainers, local and read-only)
+
+```sh
+uv run python -m scripts.contributor_triage --days 30
+```
+
+With `gh` authenticated, this lists newly opened issues and first-time external contributors' issues/PRs in the last 30 days (adjustable from 1 to 90), and potential duplicate pairs and good-first candidates from the current open issues and recent issues. Only public repositories are queried by default. `--include-private` is for authorised local use only. Output contains ticket links and fixed classifications rather than arbitrary ticket text; do not publish or commit the report.
+
+- First-time means the earliest observable issue or PR by that human in the repository, not their first contribution anywhere; current owners, members, collaborators and bots are excluded. At most 30 contributor-history lookups run per report.
+- Duplicate suggestions use lowercased title/body word sets (excluding common template words and URLs), 65% title and 35% body Jaccard similarity, with at least two shared title words and a threshold of 0.65; at least one issue must be open. These are candidates, never proof of duplication.
+- Friction flags setup/install/demo failure mentions and CI/local mismatch mentions in first PRs, including repeated categories; these do not prove a root cause.
+- Good-first candidates are unclaimed, unassigned open issues with a bounded acceptance checklist and explicit test/check or a specific failing test and short expected behaviour, small-task evidence from their title, size or label, and no detected credential, GPU or maintainer-only requirement. Review the linked acceptance criteria, dependencies and environment before recommending the work.
+
+Missing API observations or capped history lookups produce a partial-coverage warning and exit 1; an empty result in a partial section does not prove there is no work. The tool never assigns, labels, prioritises, closes, comments, requests reviews or otherwise changes GitHub. Maintainers decide what to recommend and how to act.
+
 ## Maintenance briefing (local, read-only)
 
 With `gh` authenticated as an authorised maintainer, run from this checkout:
