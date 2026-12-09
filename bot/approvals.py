@@ -216,6 +216,10 @@ def approval_reasons(
         (observations.get("review") is True, "bot review not successful on head"),
         (observations.get("should_fix_pending") is False, "Should-fix pending or unknown"),
         (
+            observations.get("machine_dismissed") is False,
+            "machine review was dismissed on this head or history is unknown",
+        ),
+        (
             observations.get("changes_requested") is False,
             "changes requested or review state unknown",
         ),

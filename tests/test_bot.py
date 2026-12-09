@@ -1506,6 +1506,7 @@ class ApprovalGitHub(GitHub):
         self.approvals: list[tuple[str, object, str]] = []
 
     def get(self, repo: str, suffix: str) -> object:
+        head = Pull.from_api(REPO, self.pr).head
         if suffix == "pulls/1":
             return self.pr
         if suffix.startswith("pulls/1/files?"):
@@ -1514,7 +1515,7 @@ class ApprovalGitHub(GitHub):
             return self.current_reviews
         if suffix.startswith("pulls/1/commits?"):
             return [{"commit": {"message": "Dependency update"}}]
-        if suffix.startswith(f"commits/{HEAD}/check-runs"):
+        if suffix.startswith(f"commits/{head}/check-runs"):
             return {
                 "check_runs": [
                     {
@@ -1524,7 +1525,7 @@ class ApprovalGitHub(GitHub):
                     }
                 ]
             }
-        if suffix.startswith(f"commits/{HEAD}/statuses"):
+        if suffix.startswith(f"commits/{head}/statuses"):
             self.status_reads += 1
             return [
                 {
@@ -1558,14 +1559,17 @@ class ApprovalGitHub(GitHub):
     def request(self, method: str, path: str, data: object = None, *, token: str = "") -> object:
         if method == "GET":
             assert not token  # membership uses App identity, never the machine credential
-            assert path == "/orgs/spot64-chess/teams/maintainers/memberships/machine-user"
+            assert (
+                path.casefold() == "/orgs/spot64-chess/teams/maintainers/memberships/machine-user"
+            )
             return {"state": "active" if self.member else "pending"}
         assert method == "POST"
         assert path == f"/repos/{REPO}/pulls/1/reviews"
+        assert isinstance(data, dict)
         self.approvals.append((path, data, token))
         return {
             "user": {"login": self.config.approval_login},
-            "commit_id": HEAD,
+            "commit_id": data["commit_id"],
             "state": "APPROVED",
         }
 
@@ -1784,6 +1788,11 @@ def test_approval_policy_guards_independently_observable(tmp_path: Path) -> None
         ("gate", False, "Gate not successful on head"),
         ("review", False, "bot review not successful on head"),
         ("should_fix_pending", True, "Should-fix pending or unknown"),
+        (
+            "machine_dismissed",
+            True,
+            "machine review was dismissed on this head or history is unknown",
+        ),
         ("changes_requested", True, "changes requested or review state unknown"),
         ("owned", False, "not exclusively maintainers-team CODEOWNERS"),
         ("owners", [TEAM, "@Tom"], "not exclusively maintainers-team CODEOWNERS"),
@@ -1809,4 +1818,49 @@ def test_approval_policy_webhook_reconciles_without_auto_merge(tmp_path: Path) -
         {"user": {"login": "machine-user"}, "state": "APPROVED", "commit_id": HEAD}
     ]
     worker.policy(job)
+    assert len(gh.approvals) == 1
+
+
+def test_dismissed_machine_review_suppresses_same_head_but_not_new_push(tmp_path: Path) -> None:
+    cfg = approvals_config(tmp_path)
+    gh = ApprovalGitHub(cfg)
+    client = FakeClient(gh, cfg, HEAD)  # type: ignore[arg-type]
+    client.proxy = Proxy(cfg, gh, Audit(tmp_path / "proxy-audit"), "fake-machine-token")
+    worker = Worker(cfg, Queue(tmp_path / "queue"), client)  # type: ignore[arg-type]
+    assert client.proxy.execute(rpc("approve")) == {"outcome": "success"}
+    gh.current_reviews = [
+        {"user": {"login": "machine-user"}, "state": "DISMISSED", "commit_id": HEAD}
+    ]
+    worker.policy(Job(1, REPO, 1, HEAD, "policy", 1))
+    assert len(gh.approvals) == 1
+    assert client.proxy.execute(rpc("approve")) == {
+        "outcome": "refused",
+        "reasons": ["machine review was dismissed on this head or history is unknown"],
+    }
+    assert len(gh.approvals) == 1
+
+    gh.pr = {**raw(OLD), "body": gh.pr["body"], "commits": 1}
+    gh.gate_head = OLD
+    worker.policy(Job(2, REPO, 1, OLD, "policy", 1))
+    assert len(gh.approvals) == 2
+    data = gh.approvals[-1][1]
+    assert isinstance(data, dict) and data["commit_id"] == OLD
+
+
+@pytest.mark.parametrize("login", ["machine-user", "Machine-User"])
+def test_any_machine_approval_on_current_head_suppresses_reapproval(
+    tmp_path: Path, login: str
+) -> None:
+    cfg = replace(approvals_config(tmp_path), approval_login=login)
+    gh = ApprovalGitHub(cfg)
+    proxy = Proxy(cfg, gh, Audit(tmp_path / "audit"), "fake-machine-token")
+    assert proxy.execute(rpc("approve")) == {"outcome": "success"}
+    gh.current_reviews = [
+        {"user": {"login": "machine-user"}, "state": "APPROVED", "commit_id": HEAD}
+    ]
+    assert proxy.execute(rpc("approve")) == {"outcome": "already approved"}
+    gh.current_reviews.append(
+        {"user": {"login": "machine-user"}, "state": "DISMISSED", "commit_id": OLD}
+    )
+    assert proxy.execute(rpc("approve")) == {"outcome": "already approved"}
     assert len(gh.approvals) == 1

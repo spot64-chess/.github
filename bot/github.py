@@ -136,25 +136,25 @@ class GitHub:
         )
         reviews = self.pages(pr.repo, f"pulls/{pr.number}/reviews")
         latest: dict[str, str] = {}
+        machine_states: set[str] = set()
         for item in reviews:
             state = str(item["state"])
-            if state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
-                latest[str(object_dict(item["user"])["login"])] = state
+            if state not in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
+                continue
+            login = str(object_dict(item["user"])["login"]).casefold()
+            latest[login] = state
+            # Dismissal is a maintainer veto for this exact head. An older
+            # approval or dismissal cannot be erased by a later review.
+            if login == self.config.approval_login.casefold() and item.get("commit_id") == pr.head:
+                machine_states.add(state)
         return {
             "gate": bool(gate) and all(c["conclusion"] == "success" for c in gate),
             "review": own_review and review.get("state") == "success",
             "review_state": review.get("state") if own_review else None,
             "should_fix_pending": own_review and "; should-fix" in str(review.get("description")),
             "review_description": review.get("description") if own_review else None,
-            "machine_approved": next(
-                (
-                    item.get("state") == "APPROVED" and item.get("commit_id") == pr.head
-                    for item in reversed(reviews)
-                    if object_dict(item["user"])["login"] == self.config.approval_login
-                    and item["state"] in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED")
-                ),
-                False,
-            ),
+            "machine_approved": "APPROVED" in machine_states,
+            "machine_dismissed": "DISMISSED" in machine_states,
             "owned": owned,
             "owners": list(owners),
             "changes_requested": "CHANGES_REQUESTED" in latest.values(),
