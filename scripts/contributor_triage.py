@@ -104,10 +104,8 @@ class Item:
 
 
 def tokens(text: str) -> set[str]:
-    # Do not count URLs, checklist markup or common issue template words as evidence.
-    return (
-        set(re.findall(r"[a-z][a-z0-9]+", re.sub(r"https?://\S+", "", text.lower()))) - STOP_WORDS
-    )
+    # Exclude URLs, version fragments and common issue template words.
+    return set(re.findall(r"\b[a-z]{2,}\b", re.sub(r"https?://\S+", "", text.lower()))) - STOP_WORDS
 
 
 def similarity(a: set[str], b: set[str]) -> float:
@@ -134,6 +132,8 @@ def duplicate_pairs(items: list[Item]) -> list[tuple[Item, Item, float]]:
 
 
 def friction(item: Item, first: bool) -> list[str]:
+    if not item.external:
+        return []
     reasons = []
     # Both words must occur on the same line to avoid distant, unrelated matches.
     if any(
@@ -245,9 +245,9 @@ def collect(now: datetime, days: int, include_private: bool = False) -> Report:
                 f"https://github.com/{repo}/issues (first contribution unverified)"
             )
     if len(external) > HISTORY_LIMIT:
-        report.missing.append(
-            f"contributor history: {len(external) - HISTORY_LIMIT} lookups beyond cap"
-        )
+        extra = len(external) - HISTORY_LIMIT
+        unit = "lookup" if extra == 1 else "lookups"
+        report.missing.append(f"contributor history: {extra} {unit} beyond cap")
 
     friction_counts: Counter[str] = Counter()
     for item in recent:
@@ -289,9 +289,16 @@ def render(report: Report, days: int) -> str:
     return "\n".join(lines)
 
 
+def days_in_range(value: str) -> int:
+    days = int(value)
+    if not 1 <= days <= 90:
+        raise argparse.ArgumentTypeError("days must be between 1 and 90")
+    return days
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--days", type=int, choices=range(1, 91), default=30)
+    parser.add_argument("--days", type=days_in_range, default=30, metavar="N")
     parser.add_argument(
         "--include-private", action="store_true", help="authorised private local use only"
     )

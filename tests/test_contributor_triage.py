@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 from datetime import UTC, datetime
 
 import pytest
@@ -119,6 +120,28 @@ def test_friction_requires_failure_and_first_pr_for_ci_mismatch() -> None:
     assert triage.friction(passing, True) == []
 
 
+def test_recurring_friction_counts_only_outside_human_authors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recent = [
+        row(1, "Install fails", author="newcomer"),
+        row(2, "Setup fails", author="returning", pr=True),
+        row(3, "Demo setup fails", author="owner", association="OWNER"),
+        row(4, "Demo setup fails", author="member", association="MEMBER"),
+        row(5, "Demo setup fails", author="collaborator", association="COLLABORATOR"),
+        row(6, "Demo setup fails", author="automation[bot]", bot=True),
+    ]
+    monkeypatch.setattr(triage, "public_repositories", lambda: {PUBLIC})
+    monkeypatch.setattr(triage, "pages", lambda path: recent)
+    monkeypatch.setattr(triage, "earliest_item", lambda repo, login: 1)
+    report = triage.collect(NOW, 30)
+    assert report.entries["Onboarding friction"] == [
+        f"https://github.com/{PUBLIC}/issues/1 — setup/install/demo failure mention",
+        f"https://github.com/{PUBLIC}/pull/2 — setup/install/demo failure mention",
+        "Recurring: setup/install/demo failure mention (2 items)",
+    ]
+
+
 def test_good_first_requires_small_executable_safe_open_work() -> None:
     body = "## Acceptance\n- [ ] Correct the example\n- [ ] Run `uv run pytest tests/test_cli.py`"
     assert triage.good_first(item(1, "Fix docs example", body))
@@ -145,6 +168,12 @@ def test_good_first_requires_small_executable_safe_open_work() -> None:
         if flags.get("pr"):
             record["pull_request"] = {}
         assert not triage.good_first(triage.Item.from_row(PUBLIC, record))
+
+
+def test_good_first_rejects_more_than_five_acceptance_items() -> None:
+    body = "## Acceptance\n" + "\n".join(f"- [ ] Test case {i}" for i in range(5))
+    assert triage.good_first(item(1, "Fix docs example", body))
+    assert not triage.good_first(item(2, "Fix docs example", body + "\n- [ ] Test more"))
 
 
 def test_good_first_accepts_specific_failing_test_and_expected_behaviour() -> None:
@@ -195,3 +224,98 @@ def test_partial_api_failure_keeps_observed_results_and_redacts_errors(
     assert f"https://github.com/{PUBLIC}/issues/1" in output
     assert PRIVATE not in output
     assert report.missing == [f"https://github.com/{PUBLIC}/issues (recent)"]
+
+
+def test_history_cap_is_reported_and_partial_cli_exits_nonzero(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    created = datetime.now(UTC).isoformat()
+    recent = [row(i, author=f"user{i:02d}", created=created) for i in range(1, 32)]
+    looked_up: list[str] = []
+    monkeypatch.setattr(triage, "public_repositories", lambda: {PUBLIC})
+    monkeypatch.setattr(triage, "pages", lambda path: recent)
+
+    def history(repo: str, login: str) -> int:
+        looked_up.append(login)
+        return int(login[4:])
+
+    monkeypatch.setattr(triage, "earliest_item", history)
+    monkeypatch.setattr(sys, "argv", ["contributor_triage", "--days", "30"])
+    assert triage.main() == 1
+    assert looked_up == [f"user{i:02d}" for i in range(1, 31)]
+    output = capsys.readouterr().out
+    assert "First-time contributors (30)" in output
+    assert "PARTIAL COVERAGE" in output
+    assert "contributor history: 1 lookup beyond cap" in output
+
+
+def test_unavailable_contributor_history_is_not_a_verified_nonfirst_contribution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(triage, "public_repositories", lambda: {PUBLIC})
+    monkeypatch.setattr(triage, "pages", lambda path: [row(1)])
+
+    def history(repo: str, login: str) -> int:
+        raise subprocess.CalledProcessError(1, ["gh"], stderr=PRIVATE)
+
+    monkeypatch.setattr(triage, "earliest_item", history)
+    report = triage.collect(NOW, 30)
+    assert not report.entries["First-time contributors"]
+    assert report.missing == [
+        f"https://github.com/{PUBLIC}/issues (contributor history)",
+        f"https://github.com/{PUBLIC}/issues (first contribution unverified)",
+    ]
+    assert PRIVATE not in triage.render(report, 30)
+
+
+def test_duplicate_threshold_inclusive_and_weights_title_more_than_body() -> None:
+    exact_a = item(1, "Chromium startup", "unable connect")
+    exact_b = item(2, "Chromium startup", "unexpected exit")
+    below_a = item(3, "Board pointer drag hangs", "move blocked")
+    below_b = item(4, "Board pointer drag hangs diagonally", "move cancelled")
+    assert triage.duplicate_score(exact_a, exact_b) == pytest.approx(0.65)
+    assert triage.duplicate_score(below_a, below_b) == pytest.approx(0.65 * 4 / 5 + 0.35 / 3)
+    assert [
+        (a.number, b.number)
+        for a, b, _ in triage.duplicate_pairs([exact_a, exact_b, below_a, below_b])
+    ] == [(1, 2)]
+
+
+def test_duplicate_requires_two_shared_title_words_excluding_template_words_urls_and_versions() -> (
+    None
+):
+    test_pairs = (
+        ("Deadline", "Deadline"),
+        ("Proposed scope alpha", "Proposed scope beta"),
+        ("See https://example.invalid/guide alpha", "See https://example.invalid/guide beta"),
+        ("Test v0.1.0", "Test v0.3.0"),
+    )
+    for left, right in test_pairs:
+        assert not triage.duplicate_pairs(
+            [item(1, left, "identical body"), item(2, right, "identical body")]
+        )
+
+
+def test_duplicate_pairs_exclude_prs_and_require_at_least_one_open_issue() -> None:
+    closed = [
+        triage.Item.from_row(PUBLIC, row(i, "Offline demo freezes", state="closed")) for i in (1, 2)
+    ]
+    opened = item(3, "Board pointer freezes")
+    pr = triage.Item.from_row(PUBLIC, row(4, "Board pointer freezes", pr=True))
+    assert not triage.duplicate_pairs([*closed, opened, pr])
+    reopened = item(5, "Offline demo freezes")
+    assert [(a.number, b.number) for a, b, _ in triage.duplicate_pairs([*closed, reopened])] == [
+        (1, 5),
+        (2, 5),
+    ]
+
+
+@pytest.mark.parametrize("value", ["0", "91"])
+def test_days_range_error_is_concise(
+    value: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(sys, "argv", ["contributor_triage", "--days", value])
+    with pytest.raises(SystemExit) as error:
+        triage.main()
+    assert error.value.code == 2
+    assert "days must be between 1 and 90" in capsys.readouterr().err
