@@ -526,7 +526,9 @@ def build_receipt(
     return receipt, problems + inspection.problems
 
 
-CODE_SPAN = re.compile(r"(`+).+?\1")
+# A code span as CommonMark reads it: an unescaped run of backticks closed by a
+# run of exactly the same length.
+CODE_SPAN = re.compile(r"(?<![`\\])(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 
 
 def outside_code(text: str) -> str:

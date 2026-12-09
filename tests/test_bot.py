@@ -41,6 +41,7 @@ from bot.review import (
     comment,
     invoke,
     model_order,
+    outside_code,
     parse_verdict,
 )
 from bot.service import Worker, webhook_handler, webhook_valid
@@ -1970,6 +1971,8 @@ def test_review_comment_keeps_findings_open_and_collapses_the_rest(verdict: str)
     assert "### Should fix" in body and "### Issues closed but not fully met" in body
     assert "closes early &lt;/details> &lt;b> &amp; `list<int> && 2>&1`" in body
     assert "</details> <b>" not in body
+    for crafted in ("`` </details> <details> `", "\\` </details> `"):
+        assert "<" not in outside_code(crafted)
     assert body.count("<details>") == body.count("</details>")
     assert "Read-only outside-contributor review" in body
     for title in ("Suggestions (2)", "Checked and fine (1)", "Checks run (1)", "Audit record"):
