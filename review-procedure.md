@@ -42,6 +42,7 @@ Tom's reviews follow the same procedure.
    - Every "Checked and fine" item names the probe or command and its result. A review without probes doesn't count.
    - Say when a claim rests on documentation rather than a run.
    - Never mention a person or bot with `@` outside a code span.
+   - Keep each item to one or two sentences: file:line, what goes wrong, the evidence. List only limitations that affect confidence in the review.
 8. **Verdict.** Before posting, confirm the head hasn't moved (`gh pr view <N> --json headRefOid`). Post the comment with `gh pr comment <N> --body-file <file>`, which prints its URL. Until a repository's ruleset requires `spot64/review` from the Spot64Bot app, the reviewer sets it with:
 
    ```sh
@@ -65,27 +66,41 @@ Large pull requests can be split into slices with one reviewer per slice. Each r
 
 ## Review comment format
 
-```text
-## Review under spot64-chess/.github review-procedure.md
+Spot64Bot titles its comment `## Spot64Bot review: <pass | blocking>`; a human reviewer uses `## Review: <pass | blocking>`. Blocking, Should fix and Issues closed but not fully met appear only when they have items, and stay open. Suggestions, Checked and fine, Checks run and Limitations are collapsed, titled with their count and left out when empty; the receipt and the audit record are collapsed too. Close every `<details>` with `</details>`, as in the Suggestions example.
+
+````text
+## Spot64Bot review: <pass | blocking>
+Reviewed `<short head sha>` under the organisation review procedure (`<short procedure commit>`) · <reviewing model> · author model: <model>
+
+| Blocking | Should fix | Issues closed but not fully met | Suggestions |
+|---|---|---|---|
+| <n> | <n> | <n> | <n> |
 
 ### Blocking
-<finding, file:line, the players affected and what they see, the probe and its output; or "None">
+- <file:line: what the players affected see; the probe and its output>
 
 ### Should fix
 ### Issues closed but not fully met
-### Suggestions
-### Checks run
-<command: result; and what was left to CI>
 
-### Checked and fine
-<item: probe or command, result>
+<details><summary>Suggestions (<n>)</summary>
 
----
+- <suggestion>
+</details>
+
+<details><summary>Checked and fine (<n>)</summary>   <item: probe or command, result>
+<details><summary>Checks run (<n>)</summary>          <command: result; what was left to CI>
+<details><summary>Limitations (<n>)</summary>
+<details><summary>Review receipt (JSON)</summary>     Spot64Bot only
+<details><summary>Audit record</summary>
+
+```text
 Spot64-Review: <commit of review-procedure.md in spot64-chess/.github used>
 Reviewed-head: <head sha>
 Verdict: <pass | blocking>
 Reviewer: <machine>, <reviewing model>; author model: <model>; fresh session: yes
 ```
+</details>
+````
 
 ## Audit
 
