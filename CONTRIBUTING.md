@@ -56,6 +56,8 @@ If an LLM fits both GPUs, it runs on the 5090. If an engine runs on Linux and Wi
    - no "Request changes" review is open;
    - if it touches a path in the repository's `.github/CODEOWNERS`, a listed owner other than its author approved it after its last push.
 
+   Spot64Bot's machine account may count as the maintainers team's owner approval only for lock-file-only and patch-level dependency updates that pass its approval policy; paths owned only by Tom are never bot-approved, and either maintainer may withdraw an allowed class at any time.
+
    A reviewer files a blocking finding as "Request changes", or as a comment when reviewing on the author's own account. Before the ruleset is bound to the app, the reviewer also posts the failed `spot64/review` status. After installation, each repository's ruleset is changed to accept that status only from the Spot64Bot app; from that point Spot64Bot sets it and people and agents do not set it by hand. GitHub enforces these rules on `main`, and on `release/*` in repositories that have release branches, whose ruleset copies `main`'s. Outside the CODEOWNERS paths no approval is required, but the independent review must still follow the procedure. If the bot is down, a maintainer may use admin rights after a recorded review under the procedure, with a note on the pull request.
 
    Spot64Bot reviews outside and fork contributions without running their code and sets the status on the reviewed head. A maintainer merges them by hand once all the conditions above hold.
