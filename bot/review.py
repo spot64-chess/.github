@@ -526,6 +526,20 @@ def build_receipt(
     return receipt, problems + inspection.problems
 
 
+CODE_SPAN = re.compile(r"(`+).+?\1")
+
+
+def outside_code(text: str) -> str:
+    """Escape HTML outside code spans, so model text can't open or close the
+    comment's collapsed sections. Code spans render literally and stay as written."""
+    out, pos = [], 0
+    for span in CODE_SPAN.finditer(text):
+        out += [text[pos : span.start()].replace("&", "&amp;").replace("<", "&lt;"), span[0]]
+        pos = span.end()
+    out.append(text[pos:].replace("&", "&amp;").replace("<", "&lt;"))
+    return "".join(out)
+
+
 def comment(
     job: Job,
     model: str,
@@ -538,12 +552,8 @@ def comment(
     def items(key: str) -> list[str]:
         entries = result[key]
         assert isinstance(entries, list)
-        # Never ping GitHub users/teams, regardless of what the model emits, and
-        # keep its text from opening or closing the comment's HTML sections.
-        return [
-            "- " + str(s).replace("@", "＠").replace("&", "&amp;").replace("<", "&lt;")
-            for s in entries
-        ]
+        # Never ping GitHub users/teams, regardless of what the model emits.
+        return ["- " + outside_code(str(s).replace("@", "＠")) for s in entries]
 
     def collapsed(title: str, body: str) -> list[str]:
         return [f"<details><summary>{title}</summary>", body, "</details>"]

@@ -1952,7 +1952,7 @@ def test_review_comment_keeps_findings_open_and_collapses_the_rest(verdict: str)
     result: dict[str, object] = {
         "verdict": verdict,
         "blocking": ["app.py:3: crashes; probe exited 1"] if verdict == "blocking" else [],
-        "should_fix": ["a.py:1: closes early </details> <b>"],
+        "should_fix": ["a.py:1: closes early </details> <b> & `list<int> && 2>&1`"],
         "issues_unmet": ["#9: criterion two unmet"],
         "suggestions": ["name the test after its case", "ping @someone"],
         "checked_fine": ["pytest: 2 passed"],
@@ -1968,7 +1968,8 @@ def test_review_comment_keeps_findings_open_and_collapses_the_rest(verdict: str)
     assert f"| {blocking} | 1 | 1 | 2 |" in body
     assert ("### Blocking" in body) == (verdict == "blocking")
     assert "### Should fix" in body and "### Issues closed but not fully met" in body
-    assert "closes early &lt;/details> &lt;b>" in body and "</details> <b>" not in body
+    assert "closes early &lt;/details> &lt;b> &amp; `list<int> && 2>&1`" in body
+    assert "</details> <b>" not in body
     assert body.count("<details>") == body.count("</details>")
     assert "Read-only outside-contributor review" in body
     for title in ("Suggestions (2)", "Checked and fine (1)", "Checks run (1)", "Audit record"):

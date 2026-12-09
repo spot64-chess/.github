@@ -66,7 +66,7 @@ Large pull requests can be split into slices with one reviewer per slice. Each r
 
 ## Review comment format
 
-Spot64Bot titles its comment `## Spot64Bot review: <pass | blocking>`; a human reviewer uses `## Review: <pass | blocking>`. Blocking, Should fix and Issues closed but not fully met appear only when they have items, and stay open. Suggestions, Checked and fine, Checks run and Limitations are collapsed, titled with their count and left out when empty; the receipt and the audit record are collapsed too.
+Spot64Bot titles its comment `## Spot64Bot review: <pass | blocking>`; a human reviewer uses `## Review: <pass | blocking>`. Blocking, Should fix and Issues closed but not fully met appear only when they have items, and stay open. Suggestions, Checked and fine, Checks run and Limitations are collapsed, titled with their count and left out when empty; the receipt and the audit record are collapsed too. Close every `<details>` with `</details>`, as in the Suggestions example.
 
 ````text
 ## Spot64Bot review: <pass | blocking>
@@ -83,6 +83,10 @@ Reviewed `<short head sha>` under the organisation review procedure (`<short pro
 ### Issues closed but not fully met
 
 <details><summary>Suggestions (<n>)</summary>
+
+- <suggestion>
+</details>
+
 <details><summary>Checked and fine (<n>)</summary>   <item: probe or command, result>
 <details><summary>Checks run (<n>)</summary>          <command: result; what was left to CI>
 <details><summary>Limitations (<n>)</summary>
