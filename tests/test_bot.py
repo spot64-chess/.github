@@ -6,6 +6,7 @@ import json
 import os
 import pwd
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import replace
@@ -19,7 +20,13 @@ import pytest
 
 from bot.config import Config, scrubbed_env, secret
 from bot.github import GitHub
-from bot.isolation import agent_command, review_identity
+from bot.isolation import (
+    agent_command,
+    remove_checkout,
+    review_identity,
+    share_worktree,
+    terminate_reviewer,
+)
 from bot.policy import Pull, codeowners, decide
 from bot.proxy import Audit, Proxy, signature
 from bot.queue import Job, Queue, route
@@ -60,6 +67,7 @@ def config(tmp_path: Path) -> Config:
         str(tmp_path / "origin"),
         False,
         "test",
+        bound=frozenset({REPO, ORG}),
     )
 
 
@@ -134,12 +142,13 @@ def verdict(
     should_fix: bool = False,
     receipt: object | None = None,
     blocking: list[str] | None = None,
+    issues_unmet: list[str] | None = None,
 ) -> str:
     value: dict[str, object] = {
         "verdict": state,
         "blocking": (["a defect"] if state == "blocking" else []) if blocking is None else blocking,
         "should_fix": ["answer this"] if should_fix else [],
-        "issues_unmet": [],
+        "issues_unmet": issues_unmet or [],
         "suggestions": [],
         "checked_fine": [],
         "checks_run": [] if outside else ["git diff: inspected"],
@@ -170,6 +179,7 @@ def test_verdict_final_message_only() -> None:
         verdict("blocking").replace("a defect", ""),
         verdict(blocking=["unexpected"]),
         verdict("blocking", blocking=[]),
+        verdict(issues_unmet=["not met"]),
     ):
         with pytest.raises(ReviewError):
             parse_verdict(bad)
@@ -428,8 +438,9 @@ def local_fixture(tmp_path: Path) -> tuple[str, str]:
     return base, head
 
 
+@pytest.mark.parametrize("bound", [True, False])
 def test_offline_worker_rate_limit_fallback_and_exact_head(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bound: bool
 ) -> None:
     monkeypatch.setattr("bot.review.agent_command", lambda cfg, args: args)
     base, head = local_fixture(tmp_path)
@@ -441,9 +452,13 @@ def test_offline_worker_rate_limit_fallback_and_exact_head(
         + ")\n"
     )
     exe.chmod(0o700)
-    cfg = replace(config(tmp_path), omp=str(exe))
+    cfg = replace(
+        config(tmp_path), omp=str(exe), bound=frozenset({REPO, ORG}) if bound else frozenset()
+    )
     item = raw(head)
     item["base"] = {"ref": "main", "sha": base}
+    if not bound:
+        item["auto_merge"] = {"enabled": True}
     gh = FakeGitHub(cfg, item)
     client = FakeClient(gh, cfg, head)
     queue = Queue(tmp_path / "queue")
@@ -455,7 +470,9 @@ def test_offline_worker_rate_limit_fallback_and_exact_head(
     assert not queue.status()["failures"]
     assert any("openai-codex/gpt-6.2-sol" in str(data) for op, data in gh.writes if op == "comment")
     assert any(op.endswith("/statuses/" + head) for op, _ in gh.writes)
-    assert not (tmp_path / "worktrees" / f"spot64-1-{head}").exists()
+    assert not any((tmp_path / "worktrees").iterdir())
+    if not bound:
+        assert not any(op == "/graphql" for op, _ in gh.writes)
 
 
 def test_outside_worker_runs_without_tools_and_posts_status(
@@ -644,6 +661,7 @@ def test_reviewer_identity_and_private_secret_fail_closed(tmp_path: Path) -> Non
     path.chmod(0o644)
     with pytest.raises(RuntimeError, match="owner-private"):
         secret(path.name, tmp_path)
+    path.chmod(0o600)
     link = tmp_path / "link"
     link.symlink_to(path)
     with pytest.raises(RuntimeError):
@@ -704,8 +722,9 @@ def test_proxy_rejects_invalid_write_fields_and_closed_or_draft(tmp_path: Path) 
     assert not gh.writes
 
 
-def test_synchronize_disables_before_review_can_be_claimed(tmp_path: Path) -> None:
-    cfg = config(tmp_path)
+@pytest.mark.parametrize("bound", [True, False])
+def test_synchronize_disables_before_review_can_be_claimed(tmp_path: Path, bound: bool) -> None:
+    cfg = replace(config(tmp_path), bound=frozenset({REPO}) if bound else frozenset())
     queue = Queue(tmp_path / "queue")
     queue.ingest("old", "pull_request", event(OLD), cfg.repositories)
     old_job = queue.claim()
@@ -752,13 +771,16 @@ def test_synchronize_disables_before_review_can_be_claimed(tmp_path: Path) -> No
                 return exc.code
 
         client.fail = True
-        assert send() == 503 and not queue.delivery_seen("sync")
-        client.fail = False
-        assert send() == 202
-        assert len(gh.writes) == 1 and gh.writes[0][0] == "/graphql"
-        assert "disablePullRequestAutoMerge" in str(gh.writes[0][1])
+        if bound:
+            assert send() == 503 and not queue.delivery_seen("sync")
+            client.fail = False
+            assert send() == 202
+            assert len(gh.writes) == 1 and gh.writes[0][0] == "/graphql"
+            assert "disablePullRequestAutoMerge" in str(gh.writes[0][1])
+        else:
+            assert send() == 202 and not gh.writes
         assert queue.cancelled(old_job)
-        assert send() == 200 and len(gh.writes) == 1
+        assert send() == 200 and len(gh.writes) == int(bound)
         new = queue.claim()
         assert new and new.head == HEAD
     finally:
@@ -872,7 +894,7 @@ def test_push_guard_variants_and_bad_commit_evidence(tmp_path: Path) -> None:
         Proxy(replace(cfg, agents=frozenset()), gh, proxy.audit).push(pr, OLD, obs)
     trees = Worktrees(cfg)
     with trees.checkout(pr) as work:
-        bundle = Path(str(work) + ".bundle")
+        bundle = work.parent.parent / f"spot64-1-{head}.bundle"
         (work / "sample").write_text("fix\n")
         trees.git(work, "add", "sample")
         tree = trees.git(work, "write-tree").strip()
@@ -906,3 +928,288 @@ def test_push_guard_variants_and_bad_commit_evidence(tmp_path: Path) -> None:
             trees.git(work, "bundle", "create", str(bundle), f"{parent}..HEAD")
             with pytest.raises(PermissionError, match=expected):
                 proxy.push(pr, commit, obs)
+
+
+def test_repair_rechecks_bundle_paths_and_preserves_moved_branch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base, head = local_fixture(tmp_path)
+    cfg = replace(config(tmp_path), fix_enabled=True)
+    item = raw(head)
+    item["base"] = {"ref": "main", "sha": base}
+    pr = Pull.from_api(REPO, item)
+    gh = FakeGitHub(cfg, item)
+    proxy = Proxy(cfg, gh, Audit(tmp_path / "audit"))
+    trees = Worktrees(cfg)
+    observations: dict[str, object] = {"owned": False, "review_state": "failure"}
+    with trees.checkout(pr) as work:
+        (work / "sample").write_text("repair\n")
+        commit = trees.fix_commit(work, pr)
+        assert commit
+        monkeypatch.setattr(gh, "contents", lambda *args: "/sample @Tom")
+        with pytest.raises(PermissionError, match="fix touches CODEOWNERS"):
+            proxy.push(pr, commit, observations)
+        monkeypatch.setattr(gh, "contents", lambda *args: None)
+        origin = tmp_path / "origin" / (REPO + ".git")
+        trees.git(origin, "update-ref", f"refs/heads/{pr.branch}", base)
+        with pytest.raises(subprocess.CalledProcessError):
+            proxy.push(pr, commit, observations)
+        assert trees.git(origin, "rev-parse", f"refs/heads/{pr.branch}").strip() == base
+
+
+def test_unbound_preserves_manual_auto_merge(tmp_path: Path) -> None:
+    cfg = replace(config(tmp_path), bound=frozenset({ORG}))
+    gh = FakeGitHub(cfg, {**raw(), "auto_merge": {"enabled": True}})
+    queue = Queue(tmp_path / "queue")
+    client = FakeClient(gh, cfg, HEAD)
+    worker = Worker(cfg, queue, client)  # type: ignore[arg-type]
+    worker.policy(Job(1, REPO, 1, HEAD, "policy", 1))
+    client.call("status", REPO, 1, HEAD, state="success", description="pass", url="")
+    assert [path for path, _ in gh.writes] == [f"/repos/{REPO}/statuses/{HEAD}"]
+    for op in ("enable", "disable", "push"):
+        with pytest.raises(PermissionError, match="not yet bound"):
+            client.call(op, REPO, 1, HEAD)
+
+
+def test_stale_synchronize_is_noop_at_proxy(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    gh = FakeGitHub(cfg, {**raw(), "auto_merge": {"enabled": True}})
+    client = FakeClient(gh, cfg, HEAD)
+    assert client.call("disable", REPO, 1, OLD) is None
+    assert not gh.writes
+    assert client.proxy.audit.tail()[0]["outcome"] == "stale"
+
+
+def test_controller_git_ignores_reviewer_attributes_and_pointer(tmp_path: Path) -> None:
+    base, head = local_fixture(tmp_path)
+    home = tmp_path / "review-home"
+    attributes = home / ".config/git/attributes"
+    attributes.parent.mkdir(parents=True)
+    attributes.write_text("* -diff\n")
+    cfg = replace(config(tmp_path), agent_home=home)
+    item = raw(head)
+    item["base"] = {"ref": "main", "sha": base}
+    pr = Pull.from_api(REPO, item)
+    trees = Worktrees(cfg)
+    with trees.checkout(pr) as work:
+        assert "-one\n+two" in trees.diff(pr, work)
+        pointer = work / ".git"
+        original = pointer.read_text()
+        pointer.write_text("gitdir: /not-a-git-directory\n")
+        assert trees.git(work, "rev-parse", "HEAD").strip() == head
+        pointer.write_text(original)
+
+
+def test_cleanup_failure_preserves_posted_status_and_allows_new_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("bot.review.agent_command", lambda cfg, args: args)
+    base, head = local_fixture(tmp_path)
+    exe = tmp_path / "omp"
+    exe.write_text("#!/usr/bin/env python3\nprint(" + repr(verdict()) + ")\n")
+    exe.chmod(0o700)
+    cfg = replace(config(tmp_path), omp=str(exe))
+    item = raw(head)
+    item["base"] = {"ref": "main", "sha": base}
+    gh = FakeGitHub(cfg, item)
+    queue = Queue(tmp_path / "queue")
+    queue.ingest("delivery", "pull_request", event(head), cfg.repositories)
+    job = queue.claim()
+    assert job
+    worker = Worker(cfg, queue, FakeClient(gh, cfg, head))  # type: ignore[arg-type]
+    original = worker.worktrees.git
+    failed: list[str] = []
+
+    def git(cwd: Path, *args: str) -> str:
+        if args[:2] == ("worktree", "remove") and not failed:
+            failed.append(args[-1])
+            raise OSError("fixture cleanup failure")
+        return original(cwd, *args)
+
+    monkeypatch.setattr(worker.worktrees, "git", git)
+    worker.run_job(job)
+    statuses = [data for path, data in gh.writes if "/statuses/" in path]
+    assert len(statuses) == 1 and isinstance(statuses[0], dict)
+    assert statuses[0]["state"] == "success"
+    assert failed and queue.status()["failures"]
+    with worker.worktrees.checkout(Pull.from_api(REPO, item)) as work:
+        assert str(work) != failed[0]
+
+
+def test_outside_receipt_cannot_claim_executable_checks() -> None:
+    job = Job(1, REPO, 1, HEAD, "review", 1)
+    _, problems = build_receipt(job, parse_verdict(verdict()), set(), outside=True, diff_chars=10)
+    assert any("outside" in problem for problem in problems)
+
+
+def test_private_config_cli_refuses_world_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from bot.__main__ import main
+
+    path = tmp_path / "config.toml"
+    path.write_text("")
+    path.chmod(0o644)
+    monkeypatch.setattr(sys, "argv", ["spot64bot", "--config", str(path), "serve"])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    assert exc.value.code == 2 and "owner-private" in capsys.readouterr().err
+
+
+def test_review_identity_checks_real_paths_and_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = config(tmp_path)
+    uid, gid = os.geteuid(), os.getegid()
+    home, state, workspace, audit = (
+        tmp_path / name for name in ("home", "state", "workspace", "audit")
+    )
+    for directory in (home, state, workspace, audit):
+        directory.mkdir(mode=0o700)
+    workspace.chmod(0o750)
+    review_uid = uid + 1
+    user = pwd.struct_passwd(("_fixture", "", review_uid, gid, "", str(home), "/bin/false"))
+    monkeypatch.setattr(pwd, "getpwnam", lambda name: user)
+    real_stat = Path.stat
+    wrong_group = False
+    wrong_home_owner = False
+
+    def stat_path(path: Path, **kwargs: Any) -> os.stat_result:
+        info = real_stat(path, **kwargs)
+        if path == home or (path == workspace and wrong_group):
+            fields = list(info)
+            if path == home and not wrong_home_owner:
+                fields[4] = review_uid
+            if path == workspace and wrong_group:
+                fields[5] = gid + 1
+            return os.stat_result(fields)
+        return info
+
+    monkeypatch.setattr(Path, "stat", stat_path)
+    cfg = replace(
+        cfg,
+        review_user=user.pw_name,
+        agent_home=home,
+        state=state,
+        workspace=workspace,
+        proxy_state=audit,
+        omp=str(Path("/usr/bin/true").resolve()),
+    )
+    assert review_identity(cfg) == user
+    assert agent_command(cfg, [cfg.omp]) == [
+        "/usr/bin/sudo",
+        "-n",
+        "-H",
+        "-u",
+        user.pw_name,
+        "--",
+        cfg.omp,
+    ]
+    workspace.chmod(0o770)
+    with pytest.raises(RuntimeError, match="workspace must"):
+        review_identity(cfg)
+    workspace.chmod(0o750)
+    wrong_group = True
+    with pytest.raises(RuntimeError, match="workspace must"):
+        review_identity(cfg)
+    wrong_group = False
+    state.chmod(0o755)
+    with pytest.raises(RuntimeError, match="serve state"):
+        review_identity(cfg)
+    state.chmod(0o700)
+    with pytest.raises(RuntimeError, match="overlap"):
+        review_identity(replace(cfg, workspace=state))
+    wrong_home_owner = True
+    with pytest.raises(RuntimeError, match="agent_home"):
+        review_identity(cfg)
+    wrong_home_owner = False
+    exe = tmp_path / "unsafe-omp"
+    exe.write_text("fixture")
+    exe.chmod(0o777)
+    with pytest.raises(RuntimeError, match="agent-writable"):
+        review_identity(replace(cfg, omp=str(exe)))
+
+
+def test_share_worktree_protects_git_pointer(tmp_path: Path) -> None:
+    pointer = tmp_path / ".git"
+    pointer.write_text("gitdir: elsewhere")
+    source = tmp_path / "sample"
+    source.write_text("fixture")
+    share_worktree(tmp_path, os.getegid())
+    assert pointer.stat().st_mode & 0o777 == 0o640
+    assert source.stat().st_mode & 0o777 == 0o660
+
+
+def test_shared_checkout_removes_private_output_after_terminating_account(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from shutil import rmtree
+
+    base, head = local_fixture(tmp_path)
+    workspace = tmp_path / "shared"
+    workspace.mkdir(mode=0o750)
+    cfg = replace(config(tmp_path), workspace=workspace)
+    user = pwd.getpwuid(os.geteuid())
+    monkeypatch.setattr("bot.review.review_identity", lambda cfg: user)
+    events: list[str] = []
+    monkeypatch.setattr("bot.review.terminate_reviewer", lambda cfg: events.append("terminate"))
+
+    def remove(cfg: Config, work: Path) -> None:
+        assert events[-1] == "terminate"
+        assert (work / "private/output").read_text() == "fixture"
+        events.append("remove")
+        rmtree(work)
+
+    monkeypatch.setattr("bot.review.remove_checkout", remove)
+    item = raw(head)
+    item["base"] = {"ref": "main", "sha": base}
+    with Worktrees(cfg).checkout(Pull.from_api(REPO, item)) as work:
+        (work / "private").mkdir(mode=0o700)
+        (work / "private/output").write_text("fixture")
+    assert events == ["terminate", "terminate", "remove"]
+    assert not work.parent.exists()
+
+
+def test_binding_config_defaults_false_and_only_enables_named_repository(tmp_path: Path) -> None:
+    source = (Path(__file__).parents[1] / "bot/config.example.toml").read_text()
+    path = tmp_path / "config.toml"
+    path.write_text(source.split("[binding.", 1)[0])
+    assert not Config.load(path).bound
+    path.write_text(
+        source.replace(f'[binding."{REPO}"]\nbound = false', f'[binding."{REPO}"]\nbound = true')
+    )
+    assert Config.load(path).bound == frozenset({REPO})
+    path.write_text(source.replace("bound = false", 'bound = "true"', 1))
+    with pytest.raises(ValueError, match="boolean bound"):
+        Config.load(path)
+
+
+def test_cleanup_commands_wait_for_empty_uid_and_remove_only_own_job_contents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config_fixture = replace(config(tmp_path), review_user="_fixture")
+    user = pwd.struct_passwd(
+        ("_fixture", "", os.geteuid() + 1, os.getegid(), "", str(tmp_path), "/bin/false")
+    )
+    monkeypatch.setattr("bot.isolation.review_identity", lambda cfg: user)
+    work = tmp_path / "checkout"
+    work.mkdir()
+    child = work / "private-output"
+    child.write_text("fixture")
+    calls: list[list[str]] = []
+
+    def run(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        calls.append(args)
+        if args[6] == "/usr/bin/pkill":
+            return subprocess.CompletedProcess(args, 0 if len(calls) == 1 else 1, b"", b"")
+        assert args[6:] == ["/bin/rm", "-rf", "--", str(work)]
+        child.unlink()
+        # Reviewer deleted its content but may not unlink the workspace root.
+        return subprocess.CompletedProcess(args, 1, b"", b"Permission denied")
+
+    monkeypatch.setattr("bot.isolation.subprocess.run", run)
+    terminate_reviewer(config_fixture)
+    remove_checkout(config_fixture, work)
+    assert len(calls) == 3 and not work.exists()
+    assert all(call[:6] == ["/usr/bin/sudo", "-n", "-H", "-u", "_fixture", "--"] for call in calls)
+    assert calls[0][6:] == calls[1][6:] == ["/usr/bin/pkill", "-KILL", "-u", "_fixture"]

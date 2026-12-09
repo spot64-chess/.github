@@ -36,6 +36,7 @@ class Config:
     proxy_state: Path | None = None
     review_user: str = ""
     workspace: Path | None = None
+    bound: frozenset[str] = frozenset()
 
     @property
     def work_root(self) -> Path:
@@ -61,6 +62,15 @@ class Config:
             raise ValueError("explicit spot64-chess repositories required")
         if "spot64-chess/.github" not in repos:
             raise ValueError("procedure repository must be allowlisted")
+        binding = object_dict(data.get("binding", {}))
+        if any(
+            repo not in repos or not isinstance(value, dict) or type(value.get("bound")) is not bool
+            for repo, value in binding.items()
+        ):
+            raise ValueError("binding must specify an allowlisted repository and boolean bound")
+        bound = frozenset(
+            repo for repo, value in binding.items() if object_dict(value)["bound"] is True
+        )
         models = strings("models")
         if not models:
             raise ValueError("at least one model required")
@@ -92,6 +102,7 @@ class Config:
             Path(data["proxy_state"]).expanduser().resolve() if "proxy_state" in data else None,
             str(data.get("review_user", "")),
             Path(data["workspace"]).expanduser().resolve() if "workspace" in data else None,
+            bound,
         )
 
 

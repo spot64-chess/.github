@@ -154,6 +154,8 @@ class Proxy:
                     self.audit.record(op, repo, number, head, "stale")
                     return None
                 raise PermissionError("head changed")
+            if op in ("enable", "disable", "push") and repo not in self.config.bound:
+                raise PermissionError("bot status not yet bound")
             if pr.outside and op not in ("comment", "status", "disable"):
                 raise PermissionError("outside contributor: read-only review; no merge or fix")
             if op == "disable":
@@ -173,7 +175,7 @@ class Proxy:
                 if state not in ("success", "failure", "error", "pending"):
                     raise PermissionError("invalid status state")
                 # Before success, disable any lingering auto-merge from an old head.
-                if pr.auto_merge:
+                if pr.auto_merge and repo in self.config.bound:
                     # Record this distinct write as well as the status update.
                     self.audit.record("disable", repo, number, head, "attempt")
                     try:

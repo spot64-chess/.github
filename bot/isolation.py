@@ -5,6 +5,8 @@ from __future__ import annotations
 import os
 import pwd
 import stat
+import subprocess
+import time
 from pathlib import Path
 
 from .config import Config
@@ -25,7 +27,7 @@ def review_identity(config: Config) -> pwd.struct_passwd:
         config.agent_home != Path(user.pw_dir).resolve()
         or home.st_uid != user.pw_uid
         or not stat.S_ISDIR(home.st_mode)
-        or home.st_mode & 0o022
+        or home.st_mode & 0o077
     ):
         raise RuntimeError("agent_home must be the review account's private home")
     state = config.state.stat()
@@ -58,11 +60,43 @@ def review_identity(config: Config) -> pwd.struct_passwd:
     return user
 
 
-def agent_command(config: Config, args: list[str]) -> list[str]:
+def reviewer_command(config: Config, args: list[str]) -> list[str]:
     user = review_identity(config)
-    # No -E, no shell, no root target; sudoers authorizes only this executable
-    # under this UID. Its configured HOME is the target user's real home.
     return ["/usr/bin/sudo", "-n", "-H", "-u", user.pw_name, "--", *args]
+
+
+def agent_command(config: Config, args: list[str]) -> list[str]:
+    return reviewer_command(config, args)
+
+
+def terminate_reviewer(config: Config) -> None:
+    """Only one job uses this dedicated UID at a time, including detached children."""
+    deadline = time.monotonic() + 10
+    while True:
+        result = subprocess.run(
+            reviewer_command(config, ["/usr/bin/pkill", "-KILL", "-u", config.review_user]),
+            timeout=10,
+            capture_output=True,
+        )
+        if result.returncode == 1 and not result.stderr:
+            return
+        if result.returncode != 0 or result.stderr or time.monotonic() >= deadline:
+            raise RuntimeError("review account process cleanup failed")
+        time.sleep(0.1)
+
+
+def remove_checkout(config: Config, path: Path) -> None:
+    # The job directory is not reviewer-writable. rm can remove the contents
+    # (even private directories), but the controller must unlink the top directory.
+    result = subprocess.run(
+        reviewer_command(config, ["/bin/rm", "-rf", "--", str(path)]),
+        timeout=30,
+        capture_output=True,
+    )
+    if result.returncode not in (0, 1):
+        raise RuntimeError("review account worktree cleanup failed")
+    if path.exists():
+        path.rmdir()  # Raises if the reviewer failed to remove any content.
 
 
 def shared_directory(path: Path, group: int) -> None:

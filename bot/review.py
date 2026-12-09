@@ -17,7 +17,14 @@ from pathlib import Path
 from scripts.review_receipt import inspect_receipt, unique_object
 
 from .config import Config, scrubbed_env
-from .isolation import agent_command, review_identity, share_worktree, shared_directory
+from .isolation import (
+    agent_command,
+    remove_checkout,
+    review_identity,
+    share_worktree,
+    shared_directory,
+    terminate_reviewer,
+)
 from .policy import Pull, object_dict, objects
 from .queue import Job
 
@@ -43,6 +50,10 @@ class Cancelled(Exception):
 
 
 class ReviewError(Exception):
+    pass
+
+
+class CleanupError(Exception):
     pass
 
 
@@ -188,6 +199,8 @@ def invoke(
             os.chown(file, -1, group)
             file.chmod(0o640)
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            if config.workspace is not None:
+                terminate_reviewer(config)
             proc = subprocess.Popen(
                 agent_command(config, [*args, "@" + str(file)]),
                 cwd=work,
@@ -205,7 +218,10 @@ def invoke(
                         raise ReviewError("session timeout/output limit")
                     time.sleep(0.2)
             finally:
-                if proc.poll() is None:
+                if config.workspace is not None:
+                    terminate_reviewer(config)
+                    proc.wait(timeout=10)
+                elif proc.poll() is None:
                     os.killpg(proc.pid, signal.SIGTERM)
                     try:
                         proc.wait(timeout=2)
@@ -249,6 +265,9 @@ class Worktrees:
             repo: threading.Lock() for repo in config.repositories
         }
         self.gitdirs: dict[Path, Path] = {}
+        self.review_lock = threading.Lock()
+        self.git_home = config.state / "controller-git"
+        self.git_home.mkdir(mode=0o700, exist_ok=True)
 
     def git(self, cwd: Path, *args: str) -> str:
         gitdir = self.gitdirs.get(cwd)
@@ -260,12 +279,16 @@ class Worktrees:
                 "core.hooksPath=/dev/null",
                 "-c",
                 "core.fsmonitor=false",
+                "-c",
+                "core.attributesFile=/dev/null",
+                "-c",
+                "core.excludesFile=/dev/null",
                 "-C",
                 str(cwd),
                 *metadata,
                 *args,
             ],
-            env=scrubbed_env(self.config.agent_home),
+            env={**scrubbed_env(self.git_home), "XDG_CONFIG_HOME": str(self.git_home)},
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             timeout=90,
@@ -277,6 +300,10 @@ class Worktrees:
 
     @contextmanager
     def checkout(self, pr: Pull) -> Iterator[Path]:
+        with self.review_lock:
+            yield from self._checkout(pr)
+
+    def _checkout(self, pr: Pull) -> Iterator[Path]:
         name = pr.repo.split("/")[1]
         root = self.config.work_root
         group = None
@@ -285,7 +312,14 @@ class Worktrees:
             for name_part in ("mirrors", "worktrees"):
                 shared_directory(root / name_part, group)
         mirror = root / "mirrors" / f"{name}.git"
-        work = root / "worktrees" / f"{name}-{pr.number}-{pr.head}"
+        work_parent = root / "worktrees"
+        work_parent.mkdir(parents=True, exist_ok=True)
+        job_dir = Path(tempfile.mkdtemp(prefix=f"{name}-{pr.number}-{pr.head}-", dir=work_parent))
+        if group is not None:
+            os.chown(job_dir, -1, group)
+            job_dir.chmod(0o2750)
+        work = job_dir / "checkout"
+        bundle = work_parent / f"{name}-{pr.number}-{pr.head}.bundle"
         with self.locks[pr.repo]:
             mirror.mkdir(parents=True, exist_ok=True)
             if group is not None:
@@ -296,9 +330,9 @@ class Worktrees:
             self.git(mirror, "fetch", "--no-tags", url, f"refs/pull/{pr.number}/head", pr.base_sha)
             if self.git(mirror, "rev-parse", "FETCH_HEAD").strip() != pr.head:
                 raise Cancelled
-            work.parent.mkdir(parents=True, exist_ok=True)
-            if work.exists():
-                self.git(mirror, "worktree", "remove", "--force", str(work))
+            if group is not None:
+                terminate_reviewer(self.config)
+            bundle.unlink(missing_ok=True)
             self.git(mirror, "worktree", "add", "--detach", str(work), pr.head)
             # Resolve this while the worktree is still controller-owned. Subsequent
             # Git commands ignore any .git pointer the unprivileged agent changes.
@@ -308,10 +342,18 @@ class Worktrees:
         try:
             yield work
         finally:
-            Path(str(work) + ".bundle").unlink(missing_ok=True)
-            with self.locks[pr.repo]:
+            try:
+                bundle.unlink(missing_ok=True)
+                if group is not None:
+                    terminate_reviewer(self.config)
+                    remove_checkout(self.config, work)
+                with self.locks[pr.repo]:
+                    self.gitdirs.pop(work, None)
+                    self.git(mirror, "worktree", "remove", "--force", str(work))
+                job_dir.rmdir()
+            except Exception as exc:
                 self.gitdirs.pop(work, None)
-                self.git(mirror, "worktree", "remove", "--force", str(work))
+                raise CleanupError(f"{work}: {type(exc).__name__}") from exc
 
     def diff(self, pr: Pull, work: Path) -> str:
         diff = self.git(
@@ -341,7 +383,11 @@ class Worktrees:
             "fix: address independent review",
         )
         commit = self.git(work, "rev-parse", "HEAD").strip()
-        bundle = Path(str(work) + ".bundle")
+        bundle = (
+            self.config.work_root
+            / "worktrees"
+            / (f"{pr.repo.split('/')[1]}-{pr.number}-{pr.head}.bundle")
+        )
         bundle.unlink(missing_ok=True)
         self.git(work, "bundle", "create", str(bundle), f"{pr.head}..HEAD")
         return commit

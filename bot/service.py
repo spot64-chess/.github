@@ -21,6 +21,7 @@ from .queue import Job, Queue
 from .review import (
     PROMPTS,
     Cancelled,
+    CleanupError,
     RateLimited,
     ReviewError,
     Worktrees,
@@ -64,6 +65,9 @@ class Worker:
         return self.client.call(op, job.repo, job.number, job.head, **args)
 
     def policy(self, job: Job, *, request_owners: bool = False) -> None:
+        if job.repo not in self.config.bound:
+            self.queue.decision(job, ("bot status not yet bound",))
+            return
         current = self.pull(job)
         if current.head != job.head:
             self.queue.decision(job, ("head changed",))
@@ -117,7 +121,7 @@ class Worker:
     def review(self, job: Job) -> None:
         pr = self.require_current(job)
         self.queue.supersede(job.repo, job.number, job.head)
-        if pr.auto_merge:
+        if pr.auto_merge and job.repo in self.config.bound:
             self.call(job, "disable")
         procedure = object_dict(self.client.call("procedure", "spot64-chess/.github"))
         if not procedure.get("text") or not re.fullmatch("[a-f0-9]{40}", str(procedure["commit"])):
@@ -203,6 +207,7 @@ class Worker:
                 self.policy(job, request_owners=True)
                 if (
                     state == "failure"
+                    and job.repo in self.config.bound
                     and self.config.fix_enabled
                     and pr.author.casefold() in self.config.trusted
                     and (
@@ -255,6 +260,9 @@ class Worker:
             self.queue.finish(job, "done")
         except Cancelled:
             self.queue.finish(job, "queued" if self.stop.is_set() else "cancelled")
+        except CleanupError as exc:
+            self.queue.finish(job, "error", f"cleanup: {exc}")
+            log("cleanup_error", job=job.id, reason=str(exc))
         except PublishedReviewError as exc:
             self.queue.finish(job, "error", f"post-review: {exc}")
             log("post_review_error", job=job.id, reason=str(exc))
@@ -330,7 +338,7 @@ def webhook_handler(
                 if (
                     event == "pull_request"
                     and data.get("action") == "synchronize"
-                    and repo in config.repositories
+                    and repo in config.bound
                 ):
                     # Do not enqueue a review until the exact new head has had
                     # its existing auto-merge disabled. This path does not wait
