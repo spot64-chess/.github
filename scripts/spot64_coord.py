@@ -16,14 +16,20 @@ checkout's organisation repository, or spot64. Every machine runs the same comma
                                    --done marks it merged; no flag gives the ticket back
   spot64-coord ask N MACHINE TEXT  ask MACHINE to act on issue/PR N: comment + needs:MACHINE
   spot64-coord answer N TEXT       reply on N and clear needs:<this machine>
-  spot64-coord check [BRANCH]      exit 1 if BRANCH's ticket belongs to another machine
-  spot64-coord setup MACHINE       one-time setup: machine name, installed copy, command
+  spot64-coord check [BRANCH]      pre-publication check: 1 on conflict, 2 if unavailable
+  spot64-coord setup MACHINE       set up machine, command and agent integrations
   spot64-coord gc [--apply]        remove finished worktrees: clean, on origin, and merged,
                                    closed, moved past or reviewed (dry run without --apply)
-  spot64-coord install-hooks       add the Claude Code hooks to ~/.claude/settings.json
-  spot64-coord hook-session        SessionStart hook: refresh the tool, remove finished
-                                   worktrees, print the status
-  spot64-coord hook-pretool        PreToolUse hook: deny git push / gh pr create on a conflict
+  spot64-coord install-hooks       install Claude Code, Codex and OMP integrations
+  spot64-coord hook-session        canonical session-start: refresh, status, worktree GC
+  spot64-coord hook-pretool        canonical pre-publication: deny git push / gh pr create
+                                   on conflict or when the claim cannot be verified
+
+Claude Code and Codex use SessionStart and PreToolUse(Bash) hooks; OMP uses its
+native default-profile extension discovery. Restart Claude Code/OMP after setup;
+in Codex review and trust the new hooks via /hooks before they can run.
+For other clients, run status and gc --apply at session start and check before
+publication. These local checks complement, not replace, GitHub enforcement.
 
 Machine names are the organisation's `machine:<name>` labels. The part of a name
 before the first "-" is its OS, which matches the `needs-test:<os>` labels. A
@@ -58,7 +64,19 @@ TOOL_REFS = ("origin/main",)
 TOOL_PATH = "scripts/spot64_coord.py"
 INSTALL_DIR = Path.home() / ".local" / "share" / "spot64" / "coord"
 MACHINE_FILE = Path.home() / ".config" / "spot64" / "machine"
-CLAUDE_SETTINGS = Path.home() / ".claude" / "settings.json"
+CLAUDE_SETTINGS = (
+    Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude") / "settings.json"
+)
+CODEX_HOOKS = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "hooks.json"
+OMP_HOOK = (
+    Path(
+        os.environ.get("PI_CODING_AGENT_DIR")
+        or Path(os.environ.get("PI_CONFIG_DIR") or Path.home() / ".omp") / "agent"
+    )
+    / "hooks"
+    / "pre"
+    / "spot64-coord.js"
+)
 _MACHINE_NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 _PUSH = re.compile(r"\bgit\b.*\bpush\b|\bgh\s+pr\s+create\b")
 
@@ -137,9 +155,9 @@ def is_push_command(command: str) -> bool:
 
 
 def merge_hooks(settings: dict[str, Any], base: str) -> list[str]:
-    """Add the SessionStart and PreToolUse(Bash) hooks to Claude Code settings in place.
+    """Merge the shared Claude Code/Codex hook schema; leave other hooks intact.
 
-    Other hooks stay. An existing spot64_coord.py hook is redirected to ``base``.
+    Redirect the previously installed coordination hooks to the installed copy.
     Returns one message per event.
     """
     hooks = settings.setdefault("hooks", {})
@@ -155,6 +173,7 @@ def merge_hooks(settings: dict[str, Any], base: str) -> list[str]:
             for entry in entries
             for hook in entry.get("hooks", [])
             if "spot64_coord.py" in hook.get("command", "")
+            and hook["command"].endswith(" " + command.rsplit(" ", 1)[-1])
         ]
         if existing:
             changed = any(hook["command"] != command for hook in existing)
@@ -736,7 +755,6 @@ def branch_tickets(branch: str, repo: str) -> list[Ticket]:
         "number",
         "-q",
         ".[0].number",
-        check=False,
     ).strip()
     if pr:
         numbers.append(pr)
@@ -750,10 +768,7 @@ def conflicts(branch: str, repo: str) -> list[str]:
     me = machine()
     problems = []
     for ref in branch_tickets(branch, repo):
-        try:
-            data = ticket(ref)
-        except SystemExit:
-            continue
+        data = ticket(ref)
         others = [m for m in data["machines"] if m != me]
         if others:
             problems.append(f"{ref} ({data['title']}) is claimed by {', '.join(others)}")
@@ -762,7 +777,11 @@ def conflicts(branch: str, repo: str) -> list[str]:
 
 def cmd_check(branch: str | None) -> int:
     branch = branch or current_branch()
-    problems = conflicts(branch, default_repo())
+    try:
+        problems = conflicts(branch, default_repo())
+    except (SystemExit, Exception) as error:
+        print(f"UNAVAILABLE: cannot verify claims on {branch}: {_hook_error(error)}")
+        return 2
     if problems:
         print(f"CONFLICT on {branch}: " + "; ".join(problems))
         return 1
@@ -1187,33 +1206,46 @@ def cmd_hook_session() -> int:
     return 0
 
 
-def cmd_hook_pretool() -> int:
-    event = json.load(sys.stdin)
+def cmd_hook_pretool(payload: str | None = None) -> int:
+    # Claude/Codex supply stdin; the OMP adapter passes the same event as JSON.
+    event = json.loads(payload) if payload is not None else json.load(sys.stdin)
     command = event.get("tool_input", {}).get("command", "")
     if not is_push_command(command):
         return 0
-    match = re.search(r"git\s+-C\s+(\S+)", command)
-    workdir = match.group(1) if match else (event.get("cwd") or os.getcwd())
+    cwd = event.get("tool_input", {}).get("workdir") or event.get("cwd") or os.getcwd()
+    # Agents commonly select a worktree via a leading cd or git -C. Interpret
+    # literal directories relative to the tool's working directory, not ours.
+    cd = re.match(r'^\s*cd\s+(?:"([^"]+)"|\'([^\']+)\'|([^\s;&]+))\s*(?:&&|;)', command)
+    if cd:
+        cwd = os.path.join(cwd, next(v for v in cd.groups() if v))
+    match = re.search(r'git\s+-C\s+(?:"([^"]+)"|\'([^\']+)\'|(\S+))', command)
+    workdir = os.path.join(cwd, next(v for v in match.groups() if v)) if match else cwd
     head = re.search(r"--head\s+(\S+)", command)
-    branch = head.group(1) if head else current_branch(workdir)
-    repo = checkout_repo(workdir)
-    if not branch or repo is None:
-        return 0
+    reason = ""
     try:
+        repo = checkout_repo(workdir)
+        if repo is None:
+            return 0
+        branch = head.group(1) if head else current_branch(workdir)
+        if not branch:
+            raise ValueError("could not identify the current branch")
         problems = conflicts(branch, repo)
-    except SystemExit:
-        return 0
-    if problems:
+        if problems:
+            reason = (
+                "; ".join(problems)
+                + ". Another machine owns this ticket. Pick another ticket, or agree a "
+                "handover and run `spot64-coord claim <N> --takeover`."
+            )
+    except (SystemExit, Exception) as error:
+        reason = f"cannot verify claims: {_hook_error(error)}. Retry before publishing."
+    if reason:
         print(
             json.dumps(
                 {
                     "hookSpecificOutput": {
                         "hookEventName": "PreToolUse",
                         "permissionDecision": "deny",
-                        "permissionDecisionReason": "spot64-coord: "
-                        + "; ".join(problems)
-                        + ". Another machine owns this ticket. Pick another ticket, or agree a "
-                        "handover and run `spot64-coord claim <N> --takeover`.",
+                        "permissionDecisionReason": f"spot64-coord: {reason}",
                     }
                 }
             )
@@ -1221,23 +1253,88 @@ def cmd_hook_pretool() -> int:
     return 0
 
 
+_OMP_MARKER = "// Generated by spot64-coord install-hooks."
+
+
+def omp_hook(installed: Path) -> str:
+    # The extension translates only the native event shape; policy lives in the tool.
+    return (
+        _OMP_MARKER
+        + "\n"
+        + f"const python = {json.dumps(sys.executable)};\n"
+        + (
+            f"const script = {json.dumps(str(installed))};\n"
+            """export default function (pi) {
+  pi.on("session_start", async (_event, ctx) => {
+    let text;
+    try {
+      const result = await pi.exec(python, [script, "hook-session"],
+                                   {cwd: ctx.cwd, timeout: 30000});
+      if (result.code !== 0) throw new Error(result.stderr);
+      text = JSON.parse(result.stdout).hookSpecificOutput.additionalContext;
+    } catch (err) {
+      text = "spot64-coord: status unavailable (" + err + ")";
+    }
+    pi.sendMessage({customType: "spot64-coord", content: text, display: true},
+                   {triggerTurn: false});
+  });
+  pi.on("tool_call", async (event, ctx) => {
+    if (event.toolName !== "bash") return;
+    try {
+      const payload = JSON.stringify({cwd: ctx.cwd, tool_input: event.input});
+      const result = await pi.exec(python, [script, "hook-pretool", payload],
+                                   {cwd: ctx.cwd, timeout: 30000});
+      if (result.code !== 0) throw new Error(result.stderr);
+      if (!result.stdout.trim()) return;
+      const decision = JSON.parse(result.stdout).hookSpecificOutput;
+      if (decision.permissionDecision === "deny")
+        return {block: true, reason: decision.permissionDecisionReason};
+    } catch (err) {
+      return {block: true, reason: "spot64-coord: pre-publication check failed (" + err + ")"};
+    }
+  });
+}
+"""
+        )
+    )
+
+
+def write_agent_config(path: Path, content: str) -> None:
+    """Keep the original file on actual changes; unchanged setup is a no-op."""
+    if path.exists():
+        old = path.read_text(encoding="utf-8")
+        if old == content:
+            return
+        backup = path.with_name(path.name + ".bak-spot64coord")
+        suffix = 1
+        while backup.exists():
+            backup = path.with_name(f"{path.name}.bak-spot64coord-{suffix}")
+            suffix += 1
+        shutil.copy2(path, backup)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
 def cmd_install_hooks() -> int:
     installed = INSTALL_DIR / "spot64_coord.py"
     if not installed.exists():
         print("Run `spot64-coord setup <machine>` first.")
         return 2
-    settings: dict[str, Any] = (
-        json.loads(CLAUDE_SETTINGS.read_text(encoding="utf-8")) if CLAUDE_SETTINGS.exists() else {}
-    )
-    messages = merge_hooks(settings, f'"{sys.executable}" "{installed}"')
-    print("\n".join(messages))
-    if CLAUDE_SETTINGS.exists():
-        CLAUDE_SETTINGS.with_name("settings.json.bak-spot64coord").write_text(
-            CLAUDE_SETTINGS.read_text(encoding="utf-8"), encoding="utf-8"
-        )
-    CLAUDE_SETTINGS.parent.mkdir(parents=True, exist_ok=True)
-    CLAUDE_SETTINGS.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
-    print(f"Wrote {CLAUDE_SETTINGS}. Open /hooks once (or restart Claude Code) to load them.")
+    base = f'"{sys.executable}" "{installed}"'
+    for client, path in (("Claude Code", CLAUDE_SETTINGS), ("Codex", CODEX_HOOKS)):
+        old = path.read_text(encoding="utf-8") if path.exists() else None
+        settings: dict[str, Any] = json.loads(old) if old is not None else {}
+        messages = merge_hooks(settings, base)
+        # Do not rewrite differently formatted user JSON if no hook changed.
+        if old is None or settings != json.loads(old):
+            write_agent_config(path, json.dumps(settings, indent=2) + "\n")
+        print(f"{client} ({path}): {', '.join(messages)}")
+    if OMP_HOOK.exists() and not OMP_HOOK.read_text(encoding="utf-8").startswith(_OMP_MARKER):
+        print(f"Cannot install OMP hook: {OMP_HOOK} belongs to the user.")
+        return 2
+    write_agent_config(OMP_HOOK, omp_hook(installed))
+    print(f"OMP ({OMP_HOOK}): installed for this agent directory.")
+    print("Restart Claude Code/OMP; in Codex open /hooks and trust the installed hooks.")
     return 0
 
 
@@ -1273,11 +1370,11 @@ def cmd_setup(name: str) -> int:
         )
         wrapper.chmod(0o755)
     print(f"Command: {wrapper} (put {bin_dir} on PATH if it is not)")
-    print("Claude Code users: run `spot64-coord install-hooks` next.")
+    hooks_result = cmd_install_hooks()
     print()
     os.environ["SPOT64_MACHINE"] = name
     print("\n".join(status_lines()))
-    return 0
+    return hooks_result
 
 
 def release_status(flags: list[str]) -> str:
@@ -1315,7 +1412,7 @@ def main(argv: list[str]) -> int:
     if command == "hook-session":
         return cmd_hook_session()
     if command == "hook-pretool":
-        return cmd_hook_pretool()
+        return cmd_hook_pretool(rest[0] if rest else None)
     print(__doc__)
     return 2
 

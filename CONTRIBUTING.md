@@ -80,12 +80,12 @@ python3 scripts/spot64_coord.py setup <machine>   # for example: setup mac
 
 On Windows, use `python` instead of `python3`. Setup writes the machine name to `~/.config/spot64/machine`, installs a copy of the tool in `~/.local/share/spot64/coord` and a `spot64-coord` command in `~/.local/bin`, and prints the current status. It changes nothing in the checkout. A machine that ran `setup` from a `spot64` checkout reruns it from here: until then its installed copy keeps working but no longer updates, because the tool has left `spot64`.
 
-With Claude Code, also run `spot64-coord install-hooks`, then open `/hooks` once or restart Claude Code. This adds two hooks to `~/.claude/settings.json` and keeps the existing ones:
+Setup installs the same coordination hooks for Claude Code, Codex and OMP, preserving existing hooks and backing up changed settings. On a machine already set up, run `spot64-coord install-hooks`. Restart Claude Code and OMP, and in Codex open `/hooks` to review and trust the hooks. OMP uses the default agent directory; for a named profile, run `install-hooks` with `PI_CODING_AGENT_DIR` set to that profile's agent directory.
 
 - At session start, the agent gets `spot64-coord status` in its context, after the installed copy refreshes itself from this repository's `origin/main`. The same hook runs `spot64-coord gc --apply`, which removes finished worktrees of the checkout the session runs in, or of this checkout outside one.
-- Before a `git push` or `gh pr create` in an organisation checkout, the hook blocks the command if the branch's ticket in that repository belongs to another machine.
+- Before a `git push` or `gh pr create` in an organisation checkout, the hook blocks the command if the branch's ticket in that repository belongs to another machine or if the claim cannot be verified.
 
-Other agents and people run `spot64-coord status` and `spot64-coord gc --apply` at the start of a session, and `spot64-coord check` before pushing.
+Other agents and people run `spot64-coord status` and `spot64-coord gc --apply` at the start of a session, and `spot64-coord check` before pushing or opening a pull request. These local checks do not replace the GitHub enforcement in rule 7.
 
 ### Commands
 
@@ -97,10 +97,10 @@ Other agents and people run `spot64-coord status` and `spot64-coord gc --apply` 
 | `spot64-coord release <repo#N> [--review\|--done]` | Change or drop the claim |
 | `spot64-coord ask <repo#N> <machine> "<request>"` | Ask another machine to act on the ticket: comment plus `needs:<machine>` |
 | `spot64-coord answer <repo#N> "<result>"` | Reply on the ticket and remove `needs:<this machine>` |
-| `spot64-coord check [branch]` | Exit 1 if another machine owns the branch's ticket |
+| `spot64-coord check [branch]` | Exit 1 if another machine owns the branch's ticket, or 2 if claims cannot be verified |
 | `spot64-coord gc [--apply]` | Remove finished worktrees (dry run without `--apply`). A worktree goes only when all of these hold: it has no changes and no ignored files other than caches and build output (`.venv`, `node_modules`, `test-results` and the like); `lsof` shows no process using it, so nothing is removed where `lsof` is missing; it hasn't changed for an hour; and its commit is on origin or in a pull request. Its work must also be over: merged, or its pull request closed. For review checkouts (a detached HEAD or a `review/*` branch), it is also enough that the branch has moved past the checkout or that `spot64/review` is set on its commit. Only local `review/*` branches are deleted. |
 | `spot64-coord setup <machine>` | One-time machine setup |
-| `spot64-coord install-hooks` | Add the Claude Code hooks |
+| `spot64-coord install-hooks` | Install or refresh the Claude Code, Codex and OMP integrations |
 
 ## Changing the rules
 
