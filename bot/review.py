@@ -32,6 +32,7 @@ from .policy import Pull, object_dict, objects
 from .queue import Job
 
 PROMPTS = Path(__file__).parent / "prompts"
+OUTSIDE_DIFF_LIMIT = 400_000
 SECTIONS = (
     "blocking",
     "should_fix",
@@ -438,65 +439,93 @@ def diff_note(omitted: int) -> str:
 
 
 def hunk_excerpt(file: FileDiff, limit: int, *, include_note: bool = True) -> tuple[str, int]:
+    line_count = file.lines
     remaining = limit - len(file.stat)
     if include_note:
-        remaining -= len(diff_note(file.lines))
-    parts = []
-    kept = 0
+        remaining -= len(diff_note(line_count))
+    if remaining <= 0:
+        note = diff_note(line_count) if include_note else ""
+        return file.stat + note, line_count
+    lines = file.patch.split("\n")
+    selected: dict[int, str] = {}
 
-    def append(line: str) -> bool:
-        nonlocal remaining, kept
-        text = (line if len(line) <= 240 else line[:237] + "...") + "\n"
-        if len(text) > remaining:
-            return False
-        parts.append(text)
-        remaining -= len(text)
-        kept += len(line) <= 240
-        return True
+    def hunk_rows(prefixes: tuple[str, ...]) -> Iterator[tuple[int, int]]:
+        header = None
+        for index, line in enumerate(lines):
+            if line.startswith("@@"):
+                header = index
+            elif line.startswith("diff --git "):
+                header = None
+            elif header is not None and line.startswith(prefixes):
+                yield header, index
 
-    header = ""
-    pending = False
-    selected: dict[str, int] = {}
-    for line in file.patch.split("\n"):
+    def add(header: int, index: int, *, partial: bool = False) -> None:
+        nonlocal remaining
+        if index in selected:
+            return
+        title = lines[header]
+        if len(title) > 240:
+            title = title[:237] + "..."
+        header_cost = len(title) + 1 if header not in selected else 0
+        room = remaining - header_cost
+        text = lines[index]
+        if len(text) + 1 > room:
+            if not partial or room <= 4:
+                return
+            text = text[: room - 4] + "..."
+        if header_cost:
+            selected[header] = title
+        selected[index] = text
+        remaining -= header_cost + len(text) + 1
+
+    # Retain at least one changed line per hunk where possible, then spend
+    # the rest of the allowance on changes before considering context.
+    changed = ("+", "-")
+    for header, index in hunk_rows(changed):
         if remaining <= 0:
             break
-        if line.startswith("@@"):
-            header = line
-            pending = True
-            selected = {}
-        elif line.startswith("diff --git "):
-            header = ""
-        elif header and line[:1] in ("+", "-") and selected.get(line[0], 0) < 2:
-            if pending:
-                if not append(header):
-                    continue
-                pending = False
-            if append(line):
-                selected[line[0]] = selected.get(line[0], 0) + 1
-    omitted = file.lines - kept
+        if header not in selected:
+            add(header, index)
+    for prefixes in (changed, (" ",)):
+        for partial in (False, True):
+            for header, index in hunk_rows(prefixes):
+                if remaining <= 0:
+                    break
+                add(header, index, partial=partial)
+    kept = sum(text == lines[index] for index, text in selected.items())
+    omitted = line_count - kept
     note = diff_note(omitted) if include_note else ""
-    return file.stat + note + "".join(parts), omitted
+    excerpt = "".join(selected[index] + "\n" for index in sorted(selected))
+    return file.stat + note + excerpt, omitted
 
 
 def trim_diff(files: list[FileDiff], total: int, per_file: int) -> str:
     # Preserve full patches until the overall cap requires trimming. Prefer
     # large/data files and stop as soon as the prompt fits.
     candidates = [file.patch or file.stat for file in files]
-    size = sum(map(len, candidates))
+    minima = [len(file.stat) + len(diff_note(file.lines)) for file in files]
+    remaining = total - sum(map(len, candidates))
+    shortened = []
     for index in sorted(range(len(files)), key=lambda i: len(files[i].patch), reverse=True):
-        if size <= total:
+        if remaining >= 0:
             break
         file = files[index]
         if not file.is_data and len(file.patch) <= per_file:
             continue
-        excerpt, _ = hunk_excerpt(file, per_file)
-        saved = len(candidates[index]) - len(excerpt)
+        saved = len(candidates[index]) - minima[index]
         if saved > 0:
+            shortened.append(index)
+            remaining += saved
+    if remaining >= 0:
+        # Choose the files to shorten before allocating the remaining chars,
+        # so an early large file cannot leave other shortened files starved.
+        for position, index in enumerate(shortened):
+            minimum = minima[index]
+            allowance = minimum + remaining // (len(shortened) - position)
+            excerpt, _ = hunk_excerpt(files[index], min(per_file, allowance))
             candidates[index] = excerpt
-            size -= saved
-    if size <= total:
+            remaining += minimum - len(excerpt)
         return "".join(candidates)
-    minima = [len(file.stat) + len(diff_note(file.lines)) for file in files]
     total_lines = sum(file.lines for file in files)
     remaining = total - sum(minima)
     shared_note = remaining < 0
@@ -660,11 +689,12 @@ class Worktrees:
         )
         pinned = f"{pr.base_sha}...{pr.head}"
         full = self.git(work, *args, "--patch", pinned)
-        if pr.outside and len(full) > self.config.prompt_diff_chars:
+        limit = OUTSIDE_DIFF_LIMIT if pr.outside else self.config.prompt_diff_chars
+        if pr.outside and len(full) > limit:
             raise ReviewError(f"diff too large for a read-only review: {len(full):,} characters")
         counts = diff_inventory(self.git(work, *args, "--numstat", "-z", pinned))
         lines = sum(counts.values())
-        if len(full) <= self.config.prompt_diff_chars:
+        if len(full) <= limit:
             return ReviewDiff(full, len(full), lines)
         stat = self.git(
             work,

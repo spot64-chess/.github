@@ -2191,6 +2191,24 @@ def test_budget_config_defaults_and_zero_rates(tmp_path: Path) -> None:
     assert (budget.cost, budget.timeout) == (3, 900)
 
 
+def test_legacy_high_review_bases_get_compatible_default_ceilings(tmp_path: Path) -> None:
+    source = (Path(__file__).parents[1] / "bot/config.example.toml").read_text()
+    source = "\n".join(
+        line
+        for line in source.splitlines()
+        if not line.startswith(("max_cost_ceiling_usd =", "timeout_ceiling_seconds ="))
+    )
+    source = source.replace("max_cost_usd = 3.0", "max_cost_usd = 25.0")
+    source = source.replace("timeout_seconds = 900", "timeout_seconds = 3600")
+    path = tmp_path / "config.toml"
+    path.write_text(source)
+    cfg = Config.load(path)
+    assert (cfg.max_cost, cfg.max_cost_ceiling_usd) == (25.0, 25.0)
+    assert (cfg.timeout, cfg.timeout_ceiling_seconds) == (3600, 3600)
+    budget = review.review_budget(cfg, 10_000)
+    assert (budget.cost, budget.timeout) == (25.0, 3600)
+
+
 def test_pinned_prompt_diff_keeps_small_changes_and_summarizes_large_files(tmp_path: Path) -> None:
     base, head = local_fixture(tmp_path)
     work = tmp_path / "repo"
@@ -2392,16 +2410,14 @@ def test_large_data_excerpt_keeps_changed_lines_and_counts_omissions(
     item["base"] = {"ref": "main", "sha": base}
     pr = Pull.from_api(REPO, item)
     full = trees.git(work, "diff", f"{base}...{head}")
-    if outside:
-        with pytest.raises(ReviewError) as exc:
-            trees.diff(pr, work)
-        assert str(exc.value) == f"diff too large for a read-only review: {len(full):,} characters"
-        return
     diff = trees.diff(pr, work)
+    if outside:
+        assert diff.prompt == full and diff.changed_lines == 1
+        return
     assert diff.full_chars == len(full) > 400 >= len(diff.prompt)
     assert diff.changed_lines == 1
     assert '+"new-entry"' in diff.prompt and "@@" in diff.prompt
-    assert "context-" not in diff.prompt
+    assert "context-" in diff.prompt
     assert f"Diff shortened; {len(full.splitlines()) - 2} diff lines omitted" in diff.prompt
     assert "read/grep" in diff.prompt and "worktree" in diff.prompt
 
@@ -2555,3 +2571,112 @@ def test_internal_trimming_prefers_data_and_stops_when_prompt_fits(
     assert "large.json | " in diff.prompt and "Diff shortened" in diff.prompt
     assert "+" + "d" * data_size not in diff.prompt
     assert "+" + "s" * source_size + "\n" in diff.prompt
+
+
+@pytest.mark.parametrize("size", [115_000, 400_001])
+def test_outside_diff_uses_historical_size_limit(tmp_path: Path, size: int) -> None:
+    _, base = local_fixture(tmp_path)
+    work = tmp_path / "repo"
+    cfg = config(tmp_path)
+    trees = Worktrees(cfg)
+    (work / "large.txt").write_text("x" * size + "\n")
+    trees.git(work, "add", ".")
+    trees.git(work, "commit", "-m", "outside review diff")
+    head = trees.git(work, "rev-parse", "HEAD").strip()
+    item = raw(head, fork=True)
+    item["base"] = {"ref": "main", "sha": base}
+    pr = Pull.from_api(REPO, item)
+    full = trees.git(work, "diff", f"{base}...{head}")
+    assert len(full) > cfg.prompt_diff_chars
+    if size <= 400_000:
+        assert len(full) <= 400_000
+        diff = trees.diff(pr, work)
+        assert diff.prompt == full and diff.full_chars == len(full) and diff.changed_lines == 1
+    else:
+        assert len(full) > 400_000
+        with pytest.raises(ReviewError) as exc:
+            trees.diff(pr, work)
+        assert str(exc.value) == f"diff too large for a read-only review: {len(full):,} characters"
+
+
+def test_internal_excerpt_fills_allowance_with_changed_lines(tmp_path: Path) -> None:
+    _, base = local_fixture(tmp_path)
+    work = tmp_path / "repo"
+    cfg = config(tmp_path)
+    trees = Worktrees(cfg)
+    (work / "large.py").write_text("".join(f"line {i:04d} " + "a" * 35 + "\n" for i in range(2500)))
+    trees.git(work, "add", ".")
+    trees.git(work, "commit", "-m", "many changed source lines")
+    head = trees.git(work, "rev-parse", "HEAD").strip()
+    item = raw(head)
+    item["base"] = {"ref": "main", "sha": base}
+    full = trees.git(work, "diff", f"{base}...{head}")
+    diff = trees.diff(Pull.from_api(REPO, item), work)
+    assert diff.full_chars == len(full) > cfg.prompt_diff_chars
+    assert cfg.prompt_file_diff_chars - 20 <= len(diff.prompt) <= cfg.prompt_file_diff_chars
+    assert diff.changed_lines == 2500
+    original = full.splitlines()
+    retained = set(diff.prompt.splitlines()).intersection(original)
+    assert sum(line.startswith("+line ") for line in retained) > 100
+    assert f"Diff shortened; {len(original) - len(retained)} diff lines omitted" in diff.prompt
+
+
+@pytest.mark.parametrize("controller", [False, True], ids=["omp", "controller"])
+def test_worker_reports_named_time_limit_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, controller: bool
+) -> None:
+    monkeypatch.setattr("bot.review.agent_command", lambda cfg, args: args)
+    base, head = local_fixture(tmp_path)
+    exe = tmp_path / "fake-omp"
+    body = (
+        "import time\ntime.sleep(10)\n"
+        if controller
+        else (
+            "import sys\n"
+            "print('Error: --max-time reached before the run ended;', file=sys.stderr)\n"
+            "sys.exit(1)\n"
+        )
+    )
+    exe.write_text("#!/usr/bin/env python3\n" + body)
+    exe.chmod(0o700)
+    cfg = replace(
+        config(tmp_path),
+        omp=str(exe),
+        timeout=1 if controller else 1500,
+        timeout_per_1k_lines_seconds=0,
+    )
+    item = raw(head)
+    item["base"] = {"ref": "main", "sha": base}
+    gh = FakeGitHub(cfg, item)
+    queue = Queue(tmp_path / "queue")
+    queue.ingest("delivery", "pull_request", event(head), cfg.repositories)
+    job = queue.claim()
+    assert job
+    Worker(cfg, queue, FakeClient(gh, cfg, head)).run_job(job)  # type: ignore[arg-type]
+    expected = f"review stopped at the {cfg.timeout:,} s time limit"
+    statuses = [data for path, data in gh.writes if "/statuses/" in path]
+    assert len(statuses) == 1
+    assert statuses[0]["state"] == "error" and statuses[0]["description"] == expected
+    assert queue.status()["last_runs"][0]["detail"] == expected
+
+
+def test_internal_excerpt_shares_allowance_between_trimmed_files(tmp_path: Path) -> None:
+    _, base = local_fixture(tmp_path)
+    work = tmp_path / "repo"
+    cfg = replace(config(tmp_path), prompt_diff_chars=15_000)
+    trees = Worktrees(cfg)
+    for file in ("alpha", "beta", "gamma"):
+        (work / f"{file}.py").write_text(
+            "".join(f"{file} line {i:04d} " + "a" * 35 + "\n" for i in range(1000))
+        )
+    trees.git(work, "add", ".")
+    trees.git(work, "commit", "-m", "multiple large source diffs")
+    head = trees.git(work, "rev-parse", "HEAD").strip()
+    item = raw(head)
+    item["base"] = {"ref": "main", "sha": base}
+    diff = trees.diff(Pull.from_api(REPO, item), work)
+    assert diff.changed_lines == 3000
+    assert 14_980 <= len(diff.prompt) <= 15_000 < diff.full_chars
+    for file in ("alpha", "beta", "gamma"):
+        assert f"{file}.py | " in diff.prompt
+        assert sum(line.startswith(f"+{file} line ") for line in diff.prompt.splitlines()) > 50

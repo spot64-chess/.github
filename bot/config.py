@@ -100,7 +100,7 @@ class Config:
         timeout = int(data.get("timeout_seconds", 900))
         cost = float(data.get("max_cost_usd", 3))
         cost_rate = float(data.get("max_cost_per_1k_lines_usd", 2.0))
-        cost_ceiling = float(data.get("max_cost_ceiling_usd", 15.0))
+        cost_ceiling = float(data.get("max_cost_ceiling_usd", max(15.0, cost)))
 
         def integer(name: str, default: int) -> int:
             value = data.get(name, default)
@@ -109,7 +109,7 @@ class Config:
             return value
 
         time_rate = integer("timeout_per_1k_lines_seconds", 300)
-        time_ceiling = integer("timeout_ceiling_seconds", 2700)
+        time_ceiling = integer("timeout_ceiling_seconds", max(2700, timeout))
         prompt_chars = integer("prompt_diff_chars", 60_000)
         file_chars = integer("prompt_file_diff_chars", 8_000)
         if min(concurrency, timeout, cost, prompt_chars, file_chars) <= 0:
