@@ -283,7 +283,6 @@ def invoke(
                     if out.tell() > 20_000_000:
                         raise ReviewError("session output limit")
                     time.sleep(0.2)
-                timed_out = proc.returncode != 0 and time.monotonic() >= deadline
             finally:
                 if config.workspace is not None:
                     terminate_reviewer(config)
@@ -318,9 +317,7 @@ def invoke(
                     f"{kind} stopped at the ${budget.cost:.2f} cost cap "
                     f"({spent}; budget for {budget.changed_lines:,} changed lines)"
                 )
-            if timed_out or any(
-                line.startswith("Error: --max-time reached") for line in errors.splitlines()
-            ):
+            if any(line.startswith("Error: --max-time reached") for line in errors.splitlines()):
                 raise ReviewError(time_stop)
             if proc.returncode:
                 if provider_limited(output, errors):
@@ -395,10 +392,19 @@ def grouped_patches(diff: str) -> dict[str, str]:
 class FileDiff:
     stat: str
     patch: str
+    is_data: bool = False
 
     @property
     def lines(self) -> int:
         return self.patch.count("\n") + bool(self.patch and not self.patch.endswith("\n"))
+
+
+def data_file(paths: tuple[str, ...]) -> bool:
+    return any(
+        path.casefold().endswith((".json", ".jsonl", ".csv", ".svg", ".lock"))
+        or path.rsplit("/", 1)[-1] == "pnpm-lock.yaml"
+        for path in paths
+    )
 
 
 def file_diffs(
@@ -416,7 +422,7 @@ def file_diffs(
             label = f"{name.strip()} | {graph.strip()}" if separator else rows[index].strip()
         else:
             label = f"{' -> '.join(paths)} | {lines} changed lines"
-        files.append(FileDiff(label + "\n", patch))
+        files.append(FileDiff(label + "\n", patch, data_file(paths)))
     # Retain even patch headers not matched to numstat; count lines only from numstat.
     files.extend(
         FileDiff(f"{header} | stat unavailable\n", patch) for header, patch in patches.items()
@@ -424,19 +430,17 @@ def file_diffs(
     return files
 
 
-def diff_note(outside: bool, omitted: int) -> str:
-    note = f"[Diff shortened; {omitted} diff lines omitted or shortened"
-    if not outside:
-        note += "; read/grep the full file in the worktree if permitted"
-    return note + ".]\n"
+def diff_note(omitted: int) -> str:
+    return (
+        f"[Diff shortened; {omitted} diff lines omitted or shortened; "
+        "read/grep the full file in the worktree if permitted.]\n"
+    )
 
 
-def hunk_excerpt(
-    file: FileDiff, limit: int, outside: bool, *, include_note: bool = True
-) -> tuple[str, int]:
+def hunk_excerpt(file: FileDiff, limit: int, *, include_note: bool = True) -> tuple[str, int]:
     remaining = limit - len(file.stat)
     if include_note:
-        remaining -= len(diff_note(outside, file.lines))
+        remaining -= len(diff_note(file.lines))
     parts = []
     kept = 0
 
@@ -470,27 +474,36 @@ def hunk_excerpt(
             if append(line):
                 selected[line[0]] = selected.get(line[0], 0) + 1
     omitted = file.lines - kept
-    note = diff_note(outside, omitted) if include_note else ""
+    note = diff_note(omitted) if include_note else ""
     return file.stat + note + "".join(parts), omitted
 
 
-def trim_diff(files: list[FileDiff], total: int, per_file: int, outside: bool) -> str:
-    candidates = [
-        file.patch
-        if file.patch and len(file.patch) <= per_file
-        else hunk_excerpt(file, per_file, outside)[0]
-        for file in files
-    ]
-    if sum(map(len, candidates)) <= total:
+def trim_diff(files: list[FileDiff], total: int, per_file: int) -> str:
+    # Preserve full patches until the overall cap requires trimming. Prefer
+    # large/data files and stop as soon as the prompt fits.
+    candidates = [file.patch or file.stat for file in files]
+    size = sum(map(len, candidates))
+    for index in sorted(range(len(files)), key=lambda i: len(files[i].patch), reverse=True):
+        if size <= total:
+            break
+        file = files[index]
+        if not file.is_data and len(file.patch) <= per_file:
+            continue
+        excerpt, _ = hunk_excerpt(file, per_file)
+        saved = len(candidates[index]) - len(excerpt)
+        if saved > 0:
+            candidates[index] = excerpt
+            size -= saved
+    if size <= total:
         return "".join(candidates)
-    minima = [len(file.stat) + len(diff_note(outside, file.lines)) for file in files]
+    minima = [len(file.stat) + len(diff_note(file.lines)) for file in files]
     total_lines = sum(file.lines for file in files)
     remaining = total - sum(minima)
     shared_note = remaining < 0
     if shared_note:
         # When repeating the note would crowd out file identities, share it.
         minima = [len(file.stat) for file in files]
-        remaining = total - len(diff_note(outside, total_lines)) - sum(minima)
+        remaining = total - len(diff_note(total_lines)) - sum(minima)
         if remaining < 0:
             raise ReviewError("prompt diff cap too small for all changed-file stats")
     selected = []
@@ -501,12 +514,12 @@ def trim_diff(files: list[FileDiff], total: int, per_file: int, outside: bool) -
             text = file.patch
         else:
             text, missing = hunk_excerpt(
-                file, min(per_file, allowance), outside, include_note=not shared_note
+                file, min(per_file, allowance), include_note=not shared_note
             )
             omitted += missing
         selected.append(text)
         remaining += minimum - len(text)
-    prefix = diff_note(outside, omitted) if shared_note else ""
+    prefix = diff_note(omitted) if shared_note else ""
     return prefix + "".join(selected)
 
 
@@ -647,12 +660,11 @@ class Worktrees:
         )
         pinned = f"{pr.base_sha}...{pr.head}"
         full = self.git(work, *args, "--patch", pinned)
+        if pr.outside and len(full) > self.config.prompt_diff_chars:
+            raise ReviewError(f"diff too large for a read-only review: {len(full):,} characters")
         counts = diff_inventory(self.git(work, *args, "--numstat", "-z", pinned))
         lines = sum(counts.values())
-        patches = grouped_patches(full)
-        if len(full) <= self.config.prompt_diff_chars and all(
-            len(patch) <= self.config.prompt_file_diff_chars for patch in patches.values()
-        ):
+        if len(full) <= self.config.prompt_diff_chars:
             return ReviewDiff(full, len(full), lines)
         stat = self.git(
             work,
@@ -664,10 +676,9 @@ class Worktrees:
             pinned,
         )
         shortened = trim_diff(
-            file_diffs(patches, counts, stat),
+            file_diffs(grouped_patches(full), counts, stat),
             self.config.prompt_diff_chars,
             self.config.prompt_file_diff_chars,
-            pr.outside,
         )
         return ReviewDiff(shortened, len(full), lines)
 

@@ -2226,24 +2226,16 @@ def test_pinned_prompt_diff_keeps_small_changes_and_summarizes_large_files(tmp_p
     item["base"] = {"ref": "main", "sha": base}
     pr = Pull.from_api(REPO, item)
     full = trees.git(work, "diff", f"{base}...{head}")
-    per_file = Worktrees(replace(cfg, prompt_file_diff_chars=600)).diff(pr, work)
-    assert per_file.full_chars == len(full)
-    assert per_file.changed_lines == 2 + len(data_paths) * 122 + 3 + 1
-    for name in data_paths:
-        assert f"{name} | " in per_file.prompt
-    assert "large.py | " in per_file.prompt
-    assert "+data-head" in per_file.prompt and "+source-head" in per_file.prompt
-    assert "x" * 1000 not in per_file.prompt
-    assert "data-tail" not in per_file.prompt
-    assert "read/grep the full file in the worktree" in per_file.prompt
-    assert "+tiny-change" in per_file.prompt
-    assert "binary.bin" in per_file.prompt
+    untrimmed = Worktrees(replace(cfg, prompt_file_diff_chars=600)).diff(pr, work)
+    assert untrimmed.prompt == full and untrimmed.full_chars == len(full)
+    assert untrimmed.changed_lines == 2 + len(data_paths) * 122 + 3 + 1
 
     trimmed = Worktrees(replace(cfg, prompt_diff_chars=1600, prompt_file_diff_chars=600)).diff(
         pr, work
     )
-    assert len(trimmed.prompt) <= 1600 < len(per_file.prompt) < len(full)
-    assert trimmed.full_chars == len(full) and trimmed.changed_lines == per_file.changed_lines
+    assert len(trimmed.prompt) <= 1600 < len(full)
+    assert trimmed.full_chars == len(full) and trimmed.changed_lines == untrimmed.changed_lines
+    assert "Diff shortened" in trimmed.prompt and "x" * 1000 not in trimmed.prompt
     for name in (*data_paths, "large.py", "tiny.py", "binary.bin", "sample"):
         assert name in trimmed.prompt
     stats_only = Worktrees(replace(cfg, prompt_diff_chars=600, prompt_file_diff_chars=600)).diff(
@@ -2351,7 +2343,9 @@ def test_pinned_diff_handles_both_file_type_changes(tmp_path: Path) -> None:
     diff = trees.diff(pr, work)
     assert diff.prompt == full
     assert diff.full_chars == len(full) and diff.changed_lines == 5
-    trimmed = Worktrees(replace(cfg, prompt_file_diff_chars=220)).diff(pr, work)
+    trimmed = Worktrees(replace(cfg, prompt_diff_chars=350, prompt_file_diff_chars=220)).diff(
+        pr, work
+    )
     assert trimmed.changed_lines == 5 and trimmed.full_chars == len(full)
     assert "regular.txt | " in trimmed.prompt and "link.txt | " in trimmed.prompt
     assert "old name.txt" in trimmed.prompt and "new name.txt" in trimmed.prompt
@@ -2384,7 +2378,7 @@ def test_large_data_excerpt_keeps_changed_lines_and_counts_omissions(
 ) -> None:
     local_fixture(tmp_path)
     work = tmp_path / "repo"
-    trees = Worktrees(replace(config(tmp_path), prompt_file_diff_chars=400))
+    trees = Worktrees(replace(config(tmp_path), prompt_diff_chars=400, prompt_file_diff_chars=400))
     data = work / "data.jsonl"
     context = '"context-' + "x" * 280 + '"\n'
     data.write_text(context * 8)
@@ -2396,24 +2390,35 @@ def test_large_data_excerpt_keeps_changed_lines_and_counts_omissions(
     head = trees.git(work, "rev-parse", "HEAD").strip()
     item = raw(head, fork=outside)
     item["base"] = {"ref": "main", "sha": base}
-    diff = trees.diff(Pull.from_api(REPO, item), work)
+    pr = Pull.from_api(REPO, item)
     full = trees.git(work, "diff", f"{base}...{head}")
+    if outside:
+        with pytest.raises(ReviewError) as exc:
+            trees.diff(pr, work)
+        assert str(exc.value) == f"diff too large for a read-only review: {len(full):,} characters"
+        return
+    diff = trees.diff(pr, work)
     assert diff.full_chars == len(full) > 400 >= len(diff.prompt)
     assert diff.changed_lines == 1
     assert '+"new-entry"' in diff.prompt and "@@" in diff.prompt
     assert "context-" not in diff.prompt
     assert f"Diff shortened; {len(full.splitlines()) - 2} diff lines omitted" in diff.prompt
-    assert ("read/grep" in diff.prompt) == (not outside)
-    assert ("worktree" in diff.prompt) == (not outside)
+    assert "read/grep" in diff.prompt and "worktree" in diff.prompt
 
 
-def test_successful_agent_exit_in_last_poll_window_is_not_timeout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("rate_limit", [False, True])
+def test_agent_exit_in_last_poll_window_keeps_its_outcome(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rate_limit: bool
 ) -> None:
     monkeypatch.setattr("bot.review.agent_command", lambda cfg, args: args)
     exe = tmp_path / "fake-omp"
     transcript = verdict()
-    exe.write_text(f"#!/usr/bin/env python3\nprint({transcript!r})\n")
+    body = (
+        "import sys\nprint('429 quota exceeded', file=sys.stderr)\nsys.exit(1)\n"
+        if rate_limit
+        else f"print({transcript!r})\n"
+    )
+    exe.write_text("#!/usr/bin/env python3\n" + body)
     exe.chmod(0o700)
     cfg = replace(config(tmp_path), omp=str(exe), timeout=1)
     process: subprocess.Popen[bytes] | None = None
@@ -2430,7 +2435,7 @@ def test_successful_agent_exit_in_last_poll_window_is_not_timeout(
             initial = False
             return 0
         assert process is not None
-        return 2 if process.poll() == 0 else 0
+        return 2 if process.poll() is not None else 0
 
     def finish(_: float) -> None:
         assert process is not None
@@ -2440,8 +2445,9 @@ def test_successful_agent_exit_in_last_poll_window_is_not_timeout(
         review, "subprocess", SimpleNamespace(Popen=spawn, TimeoutExpired=subprocess.TimeoutExpired)
     )
     monkeypatch.setattr(review, "time", SimpleNamespace(monotonic=clock, sleep=finish))
-    assert (
-        invoke(
+
+    def run() -> str:
+        return invoke(
             cfg,
             cfg.models[0],
             tmp_path,
@@ -2450,8 +2456,12 @@ def test_successful_agent_exit_in_last_poll_window_is_not_timeout(
             outside=False,
             budget=review.review_budget(cfg, 0),
         )
-        == transcript + "\n"
-    )
+
+    if rate_limit:
+        with pytest.raises(RateLimited):
+            run()
+    else:
+        assert run() == transcript + "\n"
 
 
 @pytest.mark.parametrize("stop", ["cost", "time"])
@@ -2501,3 +2511,47 @@ def test_fix_stop_preserves_named_error_and_published_review(
     assert queue.status()["last_runs"][0]["detail"] == f"post-review: {expected}"
     statuses = [data for path, data in gh.writes if "/statuses/" in path]
     assert len(statuses) == 1 and statuses[0]["state"] == "failure"
+
+
+@pytest.mark.parametrize("outside", [False, True])
+def test_large_file_kept_whole_when_total_diff_fits(tmp_path: Path, outside: bool) -> None:
+    _, base = local_fixture(tmp_path)
+    work = tmp_path / "repo"
+    cfg = config(tmp_path)
+    trees = Worktrees(cfg)
+    (work / "large.json").write_text("x" * 9000 + "\n")
+    trees.git(work, "add", ".")
+    trees.git(work, "commit", "-m", "large single-file diff")
+    head = trees.git(work, "rev-parse", "HEAD").strip()
+    item = raw(head, fork=outside)
+    item["base"] = {"ref": "main", "sha": base}
+    full = trees.git(work, "diff", f"{base}...{head}")
+    assert cfg.prompt_file_diff_chars < len(full) <= cfg.prompt_diff_chars
+    diff = trees.diff(Pull.from_api(REPO, item), work)
+    assert diff.prompt == full and diff.full_chars == len(full)
+    assert diff.changed_lines == 1
+
+
+@pytest.mark.parametrize(
+    ("data_size", "source_size", "cap"), [(16_000, 9000, 12_000), (3000, 6000, 8000)]
+)
+def test_internal_trimming_prefers_data_and_stops_when_prompt_fits(
+    tmp_path: Path, data_size: int, source_size: int, cap: int
+) -> None:
+    _, base = local_fixture(tmp_path)
+    work = tmp_path / "repo"
+    trees = Worktrees(replace(config(tmp_path), prompt_diff_chars=cap))
+    (work / "large.json").write_text("d" * data_size + "\n")
+    (work / "source.py").write_text("s" * source_size + "\n")
+    trees.git(work, "add", ".")
+    trees.git(work, "commit", "-m", "oversize total diff")
+    head = trees.git(work, "rev-parse", "HEAD").strip()
+    item = raw(head)
+    item["base"] = {"ref": "main", "sha": base}
+    full = trees.git(work, "diff", f"{base}...{head}")
+    diff = trees.diff(Pull.from_api(REPO, item), work)
+    assert len(diff.prompt) <= cap < len(full)
+    assert diff.full_chars == len(full) and diff.changed_lines == 2
+    assert "large.json | " in diff.prompt and "Diff shortened" in diff.prompt
+    assert "+" + "d" * data_size not in diff.prompt
+    assert "+" + "s" * source_size + "\n" in diff.prompt
