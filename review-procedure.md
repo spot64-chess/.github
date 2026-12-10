@@ -39,7 +39,7 @@ Tom's reviews follow the same procedure.
 6. **Checks.** Run only checks that can fail ([rule 9](CONTRIBUTING.md#rules)): the changed test files and Ruff on touched files; in `spot64` also `mypy --strict` on touched `src/` files, and frontend checks only when `apps/spot64-web` changed. Read CI's results on the head commit (`gh api repos/<repo>/commits/<head>/check-runs`) instead of rerunning what CI covers.
 7. **Write the review** as one pull request comment in the format below. Write to the author in plain language. Severity is user impact.
    - **Blocking** means a demonstrated regression or a broken guardrail, with the probe that reproduces it. A problem that only appears after an operator changes configuration mid-session, and that is already documented as a limitation, is "Should fix", not "Blocking".
-   - Every unmet acceptance criterion of an issue the pull request closes (`Closes`, `Fixes` or `Resolves #N`) is Blocking: "Closes #N: '<criterion>' is not met (<evidence>). Finish it, or change Closes to Refs and narrow the issue." Every unverified criterion is Should fix, until evidence is provided or the issue is narrowed.
+   - Every unmet acceptance criterion of an issue the pull request closes (`Closes`, `Fixes` or `Resolves #N`) is Blocking: "<ref>: '<criterion>' is not met (<evidence>). Finish it, or change the closing keyword to Refs and narrow the issue." Every unverified criterion is Should fix: "<ref>: '<criterion>' is unverified. Provide evidence, or change the closing keyword to Refs and narrow the issue." Use `#N` for the pull request's repository, `owner/repo#N` otherwise.
    - Every "Checked and fine" item names the probe or command and its result. A review without probes doesn't count.
    - Say when a claim rests on documentation rather than a run.
    - Never mention a person or bot with `@` outside a code span.
@@ -73,7 +73,7 @@ Spot64Bot titles its comment `## Spot64Bot review: PASS`, or `FAIL` when there a
 ## Spot64Bot review: <PASS | FAIL>
 Reviewed `<short head sha>` under the organisation review procedure (`<short procedure commit>`) · <reviewing model> · author model: <model>
 
-**Closes #N:** <met> of <total> acceptance criteria met, <k> unverified.  (only for issues the pull request closes)
+**Issue <ref>:** <met> of <total> acceptance criteria met, <k> unverified.  (only for issues the pull request closes)
 
 **Touches code-owner paths:** a code owner's approval is required, and Spot64Bot will not merge this pull request.   (only when CODEOWNERS paths are touched)
 
