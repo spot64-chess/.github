@@ -19,6 +19,7 @@ from urllib.request import Request, urlopen
 
 import pytest
 
+from bot import review
 from bot.approvals import DEPENDENCIES, TEAM, approval_reasons, file_reasons, manifest_patch_only
 from bot.config import Config, scrubbed_env, secret
 from bot.github import GitHub
@@ -766,7 +767,15 @@ def test_rate_limit_ignores_diff_and_tool_output(
         }
     )
     with pytest.raises(ReviewError, match="missing final assistant verdict"):
-        invoke(cfg, cfg.models[0], tmp_path, "fake diff: 429", lambda: False, outside=False)
+        invoke(
+            cfg,
+            cfg.models[0],
+            tmp_path,
+            "fake diff: 429",
+            lambda: False,
+            budget=review.review_budget(cfg, 0),
+            outside=False,
+        )
     output(
         {
             "type": "message_end",
@@ -778,7 +787,15 @@ def test_rate_limit_ignores_diff_and_tool_output(
         }
     )
     with pytest.raises(RateLimited):
-        invoke(cfg, cfg.models[0], tmp_path, "fixture", lambda: False, outside=False)
+        invoke(
+            cfg,
+            cfg.models[0],
+            tmp_path,
+            "fixture",
+            lambda: False,
+            budget=review.review_budget(cfg, 0),
+            outside=False,
+        )
 
 
 def test_proxy_rejects_invalid_write_fields_and_closed_or_draft(tmp_path: Path) -> None:
@@ -961,8 +978,13 @@ def test_receipt_controller_binds_identity_and_linked_url() -> None:
         )
     )
     url = f"https://github.com/{REPO}/issues/8"
-    receipt, problems = build_receipt(job, result, {url}, outside=False, diff_chars=20)
+    receipt, problems = build_receipt(
+        job, result, {url}, outside=False, diff_chars=20, prompt_diff_chars=10
+    )
     assert not problems and receipt["repository"] == REPO and receipt["reviewed_head"] == HEAD
+    assert receipt["commands"][0]["result"] == (
+        "Controller captured 20 characters of pinned diff; 10 characters went into the prompt."
+    )
     assert receipt["linked_issues"] == [
         {"url": url, "criteria": [{"criterion": "test", "outcome": "met", "evidence": ["check-1"]}]}
     ]
@@ -1094,7 +1116,10 @@ def test_controller_git_ignores_reviewer_attributes_and_pointer(tmp_path: Path) 
     pr = Pull.from_api(REPO, item)
     trees = Worktrees(cfg)
     with trees.checkout(pr) as work:
-        assert "-one\n+two" in trees.diff(pr, work)
+        diff = trees.diff(pr, work)
+        assert "-one\n+two" in diff.prompt
+        assert diff.changed_lines == 2
+        assert diff.full_chars == len(diff.prompt)
         pointer = work / ".git"
         original = pointer.read_text()
         pointer.write_text("gitdir: /not-a-git-directory\n")
@@ -1102,7 +1127,7 @@ def test_controller_git_ignores_reviewer_attributes_and_pointer(tmp_path: Path) 
         pointer.write_text(original)
 
 
-@pytest.mark.parametrize("outcome", ["pass", "error", "rate", "cancel"])
+@pytest.mark.parametrize("outcome", ["pass", "error", "cost", "rate", "cancel"])
 def test_cleanup_failure_preserves_review_outcome_and_retries_leftover(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: str
 ) -> None:
@@ -1112,6 +1137,16 @@ def test_cleanup_failure_preserves_review_outcome_and_retries_leftover(
     body = {
         "pass": "print(" + repr(verdict()) + ")",
         "error": "sys.exit(1)",
+        "cost": "print("
+        + repr(
+            json.dumps(
+                {
+                    "type": "message_end",
+                    "message": {"role": "assistant", "usage": {"cost": {"total": 1.2}}},
+                }
+            )
+        )
+        + "); sys.exit(3)",
         "rate": 'print("429 quota exceeded", file=sys.stderr); sys.exit(1)',
         "cancel": "",
     }[outcome]
@@ -1152,7 +1187,12 @@ def test_cleanup_failure_preserves_review_outcome_and_retries_leftover(
     statuses = [data for path, data in gh.writes if "/statuses/" in path]
     state, expected_status, reason = {
         "pass": ("done", "success", ""),
-        "error": ("error", "error", "OMP returned nonzero"),
+        "error": ("error", "error", "OMP exited with code 1"),
+        "cost": (
+            "error",
+            "error",
+            "review stopped at the $1.00 cost cap ($1.20 spent; budget for 2 changed lines)",
+        ),
         "rate": ("queued", None, "provider rate limited"),
         "cancel": ("cancelled", None, ""),
     }[outcome]
@@ -1164,7 +1204,7 @@ def test_cleanup_failure_preserves_review_outcome_and_retries_leftover(
     else:
         assert len(statuses) == 1 and isinstance(statuses[0], dict)
         assert statuses[0]["state"] == expected_status
-        if outcome == "error":
+        if outcome in ("error", "cost"):
             assert statuses[0]["description"] == reason
     errors = report["cleanup_errors"]
     assert isinstance(errors, list) and len(errors) == 1 and errors[0]["job_id"] == job.id
@@ -1176,7 +1216,9 @@ def test_cleanup_failure_preserves_review_outcome_and_retries_leftover(
 
 def test_outside_receipt_cannot_claim_executable_checks() -> None:
     job = Job(1, REPO, 1, HEAD, "review", 1)
-    _, problems = build_receipt(job, parse_verdict(verdict()), set(), outside=True, diff_chars=10)
+    _, problems = build_receipt(
+        job, parse_verdict(verdict()), set(), outside=True, diff_chars=10, prompt_diff_chars=10
+    )
     assert any("outside" in problem for problem in problems)
 
 
@@ -1394,9 +1436,17 @@ def test_invoke_stops_account_before_and_after_session(
         "bot.review.terminate_reviewer", lambda cfg: observed.append(marker.exists())
     )
     assert (
-        parse_verdict(invoke(cfg, cfg.models[0], work, "fixture", lambda: False, outside=False))[
-            "verdict"
-        ]
+        parse_verdict(
+            invoke(
+                cfg,
+                cfg.models[0],
+                work,
+                "fixture",
+                lambda: False,
+                budget=review.review_budget(cfg, 0),
+                outside=False,
+            )
+        )["verdict"]
         == "pass"
     )
     assert observed == [False, True]
@@ -2044,7 +2094,12 @@ def test_closed_issue_criteria_review(outcome: str, state: str, issue_repo: str,
         )
     )
     receipt, problems = build_receipt(
-        job, result, {f"https://github.com/{issue_repo}/issues/8"}, outside=False, diff_chars=20
+        job,
+        result,
+        {f"https://github.com/{issue_repo}/issues/8"},
+        outside=False,
+        diff_chars=20,
+        prompt_diff_chars=20,
     )
     assert not problems
     body = comment(job, "m/model", "unknown", BASE, result, receipt, outside=False, owned=False)
@@ -2073,3 +2128,194 @@ def test_closed_issue_criteria_review(outcome: str, state: str, issue_repo: str,
         ]
         assert f"### Should fix\n\n- {ref}: 'sample contains two' is unverified." in body
         assert f"**Issue {ref}:** 1 of 2 acceptance criteria met, 1 unverified." in body
+
+
+@pytest.mark.parametrize(
+    ("lines", "cost", "timeout"),
+    [(0, 3.0, 900), (1, 3.002, 901), (3100, 9.2, 1830), (20_000, 15.0, 2700)],
+)
+def test_review_budget_scales_with_changed_lines(
+    tmp_path: Path, lines: int, cost: float, timeout: int
+) -> None:
+    cfg = replace(config(tmp_path), max_cost=3, timeout=900)
+    budget = review.review_budget(cfg, lines)
+    assert budget.cost == pytest.approx(cost)
+    assert budget.timeout == timeout
+    assert budget.changed_lines == lines
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("max_cost_per_1k_lines_usd", "-0.01"),
+        ("max_cost_ceiling_usd", "2.99"),
+        ("max_cost_ceiling_usd", "nan"),
+        ("timeout_per_1k_lines_seconds", "-1"),
+        ("timeout_ceiling_seconds", "899"),
+        ("prompt_diff_chars", "0"),
+        ("prompt_file_diff_chars", "-1"),
+    ],
+)
+def test_invalid_review_budget_config(tmp_path: Path, key: str, value: str) -> None:
+    source = (Path(__file__).parents[1] / "bot/config.example.toml").read_text()
+    source = "\n".join(line for line in source.splitlines() if not line.startswith(key + " ="))
+    path = tmp_path / "config.toml"
+    path.write_text(f"{key} = {value}\n" + source)
+    with pytest.raises(ValueError):
+        Config.load(path)
+
+
+def test_budget_config_defaults_and_zero_rates(tmp_path: Path) -> None:
+    source = (Path(__file__).parents[1] / "bot/config.example.toml").read_text()
+    keys = (
+        "max_cost_per_1k_lines_usd",
+        "max_cost_ceiling_usd",
+        "timeout_per_1k_lines_seconds",
+        "timeout_ceiling_seconds",
+        "prompt_diff_chars",
+        "prompt_file_diff_chars",
+    )
+    path = tmp_path / "config.toml"
+    source = "\n".join(
+        line for line in source.splitlines() if not line.startswith(tuple(k + " =" for k in keys))
+    )
+    path.write_text(source)
+    cfg = Config.load(path)
+    assert (cfg.max_cost_per_1k_lines_usd, cfg.max_cost_ceiling_usd) == (2, 15)
+    assert (cfg.timeout_per_1k_lines_seconds, cfg.timeout_ceiling_seconds) == (300, 2700)
+    assert (cfg.prompt_diff_chars, cfg.prompt_file_diff_chars) == (60_000, 8000)
+    path.write_text("max_cost_per_1k_lines_usd = 0.0\ntimeout_per_1k_lines_seconds = 0\n" + source)
+    cfg = Config.load(path)
+    budget = review.review_budget(cfg, 20_000)
+    assert (budget.cost, budget.timeout) == (3, 900)
+
+
+def test_pinned_prompt_diff_keeps_small_changes_and_summarizes_large_files(tmp_path: Path) -> None:
+    base, head = local_fixture(tmp_path)
+    work = tmp_path / "repo"
+    cfg = config(tmp_path)
+    trees = Worktrees(cfg)
+    item = raw(head)
+    item["base"] = {"ref": "main", "sha": base}
+    pr = Pull.from_api(REPO, item)
+    full = trees.git(work, "diff", f"{base}...{head}")
+    small = trees.diff(pr, work)
+    assert small.prompt == full
+    assert small.full_chars == len(full) and small.changed_lines == 2
+
+    data_paths = (
+        "data.json",
+        "data.jsonl",
+        "table.csv",
+        "image.svg",
+        "uv.lock",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "other.lock",
+    )
+    for name in data_paths:
+        (work / name).write_text("data-head\n" + "data\n" * 20 + "data-tail\n")
+    (work / "large.py").write_text("source-head\n" + "x" * 1000 + "\n" + "source-tail\n")
+    (work / "tiny.py").write_text("tiny-change\n")
+    (work / "binary.bin").write_bytes(b"\0binary")
+    trees.git(work, "add", ".")
+    trees.git(work, "commit", "-m", "larger head")
+    head = trees.git(work, "rev-parse", "HEAD").strip()
+    item = raw(head)
+    item["base"] = {"ref": "main", "sha": base}
+    pr = Pull.from_api(REPO, item)
+    full = trees.git(work, "diff", f"{base}...{head}")
+    per_file = Worktrees(replace(cfg, prompt_file_diff_chars=600)).diff(pr, work)
+    assert per_file.full_chars == len(full)
+    assert per_file.changed_lines == 2 + len(data_paths) * 22 + 3 + 1
+    for name in data_paths:
+        assert f"{name} | " in per_file.prompt
+    assert "large.py | " in per_file.prompt
+    assert "+data-head" in per_file.prompt and "+source-head" in per_file.prompt
+    assert "x" * 1000 not in per_file.prompt
+    assert "data-tail" not in per_file.prompt
+    assert "read/grep the full file in the worktree" in per_file.prompt
+    assert "+tiny-change" in per_file.prompt
+    assert "binary.bin" in per_file.prompt
+
+    trimmed = Worktrees(replace(cfg, prompt_diff_chars=1600, prompt_file_diff_chars=600)).diff(
+        pr, work
+    )
+    assert len(trimmed.prompt) <= 1600 < len(per_file.prompt) < len(full)
+    assert trimmed.full_chars == len(full) and trimmed.changed_lines == per_file.changed_lines
+    for name in (*data_paths, "large.py", "tiny.py", "binary.bin", "sample"):
+        assert name in trimmed.prompt
+    stats_only = Worktrees(replace(cfg, prompt_diff_chars=600, prompt_file_diff_chars=600)).diff(
+        pr, work
+    )
+    assert len(stats_only.prompt) <= 600
+    assert "read/grep the full file in the worktree" in stats_only.prompt
+    for name in (*data_paths, "large.py", "tiny.py", "binary.bin", "sample"):
+        assert f"{name} | " in stats_only.prompt
+
+
+def test_omp_cost_stop_sums_final_assistant_usage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("bot.review.agent_command", lambda cfg, args: args)
+    exe = tmp_path / "fake-omp"
+    events = []
+    for cost in (1.5, 7.82):
+        message = {"role": "assistant", "usage": {"cost": {"total": cost}}}
+        events.extend(
+            [
+                {"type": "message_update", "message": message},
+                {"type": "message_end", "message": message},
+            ]
+        )
+    events.append(
+        {"type": "message_end", "message": {"role": "toolResult", "usage": {"cost": {"total": 99}}}}
+    )
+    transcript = "\n".join(json.dumps(event) for event in events)
+    exe.write_text(
+        "#!/usr/bin/env python3\nimport sys\n"
+        "assert float(sys.argv[sys.argv.index('--max-cost')+1]) == 9.2\n"
+        "assert sys.argv[sys.argv.index('--max-time')+1] == '1830'\n"
+        f"print({transcript!r})\nsys.exit(3)\n"
+    )
+    exe.chmod(0o700)
+    cfg = replace(config(tmp_path), omp=str(exe), max_cost=3, timeout=900)
+    recorded = []
+    with pytest.raises(ReviewError) as exc:
+        invoke(
+            cfg,
+            cfg.models[0],
+            tmp_path,
+            "fixture",
+            lambda: False,
+            outside=False,
+            budget=review.review_budget(cfg, 3100),
+            record=lambda out, err: recorded.append(out),
+        )
+    assert str(exc.value) == (
+        "review stopped at the $9.20 cost cap ($9.32 spent; budget for 3,100 changed lines)"
+    )
+    assert recorded == [transcript + "\n"]
+
+
+@pytest.mark.parametrize("controller", [False, True])
+def test_omp_time_limit_stop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, controller: bool
+) -> None:
+    monkeypatch.setattr("bot.review.agent_command", lambda cfg, args: args)
+    exe = tmp_path / "fake-omp"
+    body = (
+        "import time\ntime.sleep(10)\n"
+        if controller
+        else (
+            "import sys\n"
+            "print('Error: --max-time reached before the run ended;', file=sys.stderr)\n"
+            "sys.exit(1)\n"
+        )
+    )
+    exe.write_text("#!/usr/bin/env python3\n" + body)
+    exe.chmod(0o700)
+    cfg = replace(config(tmp_path), omp=str(exe), timeout=1 if controller else 1500)
+    budget = review.review_budget(cfg, 0)
+    with pytest.raises(ReviewError, match=f"review stopped at the {budget.timeout:,} s time limit"):
+        invoke(cfg, cfg.models[0], tmp_path, "fixture", lambda: False, outside=False, budget=budget)

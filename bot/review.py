@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import signal
@@ -13,6 +14,7 @@ import threading
 import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from scripts.review_receipt import inspect_receipt, unique_object
@@ -157,6 +159,47 @@ def provider_limited(output: str, stderr: str) -> bool:
     return False
 
 
+@dataclass(frozen=True)
+class ReviewBudget:
+    cost: float
+    timeout: int
+    changed_lines: int
+
+
+def review_budget(config: Config, changed_lines: int) -> ReviewBudget:
+    return ReviewBudget(
+        min(
+            config.max_cost_ceiling_usd,
+            config.max_cost + config.max_cost_per_1k_lines_usd * changed_lines / 1000,
+        ),
+        min(
+            config.timeout_ceiling_seconds,
+            config.timeout + (config.timeout_per_1k_lines_seconds * changed_lines + 999) // 1000,
+        ),
+        changed_lines,
+    )
+
+
+def response_spend(output: str) -> float | None:
+    """Sum final assistant usage only, not cumulative streaming deltas."""
+    spend = None
+    for line in output.splitlines():
+        try:
+            event = object_dict(json.loads(line))
+            if event.get("type") != "message_end":
+                continue
+            message = object_dict(event.get("message"))
+            if message.get("role") != "assistant":
+                continue
+            usage = object_dict(message.get("usage"))
+            total = object_dict(usage.get("cost")).get("total")
+        except ValueError:
+            continue
+        if type(total) in (int, float) and math.isfinite(total) and total >= 0:
+            spend = (spend or 0) + total
+    return spend
+
+
 def invoke(
     config: Config,
     model: str,
@@ -164,6 +207,7 @@ def invoke(
     prompt: str,
     cancelled: Callable[[], bool],
     *,
+    budget: ReviewBudget,
     outside: bool,
     fix: bool = False,
     record: Callable[[str, str], None] | None = None,
@@ -191,9 +235,9 @@ def invoke(
         "--profile",
         config.profile,
         "--max-cost",
-        str(config.max_cost),
+        str(budget.cost),
         "--max-time",
-        str(config.timeout),
+        str(budget.timeout),
     ]
     if not outside:
         args += ["--tools", tools, "--auto-approve"]
@@ -215,6 +259,8 @@ def invoke(
             os.chown(file, -1, group)
             file.chmod(0o640)
         with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            kind = "fix" if fix else "review"
+            time_stop = f"{kind} stopped at the {budget.timeout:,} s time limit"
             if config.workspace is not None:
                 terminate_reviewer(config)
             proc = subprocess.Popen(
@@ -226,13 +272,16 @@ def invoke(
                 start_new_session=True,
             )
             try:
-                deadline = time.monotonic() + config.timeout
+                deadline = time.monotonic() + budget.timeout
                 while proc.poll() is None:
                     if cancelled():
                         raise Cancelled
-                    if time.monotonic() >= deadline or out.tell() > 20_000_000:
-                        raise ReviewError("session timeout/output limit")
+                    if time.monotonic() >= deadline:
+                        raise ReviewError(time_stop)
+                    if out.tell() > 20_000_000:
+                        raise ReviewError("session output limit")
                     time.sleep(0.2)
+                timed_out = time.monotonic() >= deadline
             finally:
                 if config.workspace is not None:
                     terminate_reviewer(config)
@@ -260,10 +309,21 @@ def invoke(
                     record(output, errors)
             if len(raw_output) > 20_000_000 or len(errors) > 1_000_000:
                 raise ReviewError("session output limit")
+            if proc.returncode == 3:
+                spend = response_spend(output)
+                spent = f"${spend:.2f} spent" if spend is not None else "spend unavailable"
+                raise ReviewError(
+                    f"{kind} stopped at the ${budget.cost:.2f} cost cap "
+                    f"({spent}; budget for {budget.changed_lines:,} changed lines)"
+                )
+            if timed_out or any(
+                line.startswith("Error: --max-time reached") for line in errors.splitlines()
+            ):
+                raise ReviewError(time_stop)
             if proc.returncode:
                 if provider_limited(output, errors):
                     raise RateLimited
-                raise ReviewError("OMP returned nonzero")
+                raise ReviewError(f"OMP exited with code {proc.returncode}")
             if not fix:
                 try:
                     parse_verdict(output)
@@ -272,6 +332,105 @@ def invoke(
                         raise RateLimited from None
                     raise
             return output
+
+
+@dataclass(frozen=True)
+class ReviewDiff:
+    prompt: str
+    full_chars: int
+    changed_lines: int
+
+
+def diff_inventory(numstat: str) -> tuple[int, list[tuple[str, ...]]]:
+    """Read NUL-separated numstat, including the two paths of a rename/copy."""
+    lines = 0
+    paths = []
+    entries = iter(numstat.split("\0"))
+    for entry in entries:
+        if not entry:
+            continue
+        added, deleted, path = entry.split("\t", 2)
+        if added != "-" and deleted != "-":
+            lines += int(added) + int(deleted)
+        paths.append((path,) if path else (next(entries), next(entries)))
+    return lines, paths
+
+
+def data_file(paths: tuple[str, ...]) -> bool:
+    return any(
+        path.casefold().endswith((".json", ".jsonl", ".csv", ".svg", ".lock"))
+        or path.rsplit("/", 1)[-1] == "pnpm-lock.yaml"
+        for path in paths
+    )
+
+
+DIFF_NOTE = "\n[Diff shortened; read/grep the full file in the worktree if permitted.]\n"
+
+
+def hunk_excerpt(stat: str, patch: str, limit: int) -> str:
+    parts = [stat]
+    remaining = limit - len(stat)
+    following = 0
+    for line in patch.splitlines():
+        if remaining <= 0:
+            break
+        if line.startswith("@@"):
+            following = 3
+        elif following:
+            following -= 1
+        else:
+            continue
+        text = (line if len(line) <= 240 else line[:237] + "...") + "\n"
+        if len(text) > remaining:
+            break
+        parts.append(text)
+        remaining -= len(text)
+    return "".join(parts)
+
+
+def trim_diff(
+    patches: list[str], paths: list[tuple[str, ...]], stat: str, total: int, per_file: int
+) -> str:
+    # The stat output's final line is the aggregate; the preceding rows are in
+    # the same order as numstat and patch. Keep each path even when nothing fits.
+    rows = stat.splitlines()[:-1]
+    if len(rows) != len(patches) or len(paths) != len(patches):
+        raise ReviewError("pinned diff inventory mismatch")
+    stat_lines = []
+    for row in rows:
+        name, _, graph = row.rpartition(" | ")
+        stat_lines.append(f"{name.strip()} | {graph.strip()}")
+    summaries = [line + DIFF_NOTE for line in stat_lines]
+    candidates = [
+        hunk_excerpt(summary, patch, per_file)
+        if data_file(path) or len(patch) > per_file
+        else patch
+        for patch, path, summary in zip(patches, paths, summaries, strict=True)
+    ]
+    if sum(map(len, candidates)) <= total:
+        return "".join(candidates)
+    prefix = ""
+    remaining = total - sum(map(len, summaries))
+    if remaining < 0:
+        # When repeating the note would crowd out file identities, share it.
+        prefix = DIFF_NOTE.lstrip("\n")
+        summaries = [line + "\n" for line in stat_lines]
+        remaining = total - len(prefix) - sum(map(len, summaries))
+        if remaining < 0:
+            raise ReviewError("prompt diff cap too small for all changed-file stats")
+    selected = []
+    for index, (candidate, summary, patch) in enumerate(
+        zip(candidates, summaries, patches, strict=True)
+    ):
+        allowance = len(summary) + remaining // (len(patches) - index)
+        text = (
+            candidate
+            if len(candidate) <= allowance
+            else hunk_excerpt(summary, patch, min(per_file, allowance))
+        )
+        selected.append(text)
+        remaining += len(summary) - len(text)
+    return prefix + "".join(selected)
 
 
 class Worktrees:
@@ -397,13 +556,33 @@ class Worktrees:
                 with self.locks[pr.repo]:
                     self._remove_job(mirror, job_dir, group, report)
 
-    def diff(self, pr: Pull, work: Path) -> str:
-        diff = self.git(
-            work, "diff", "--no-ext-diff", "--no-textconv", f"{pr.base_sha}...{pr.head}"
+    def diff(self, pr: Pull, work: Path) -> ReviewDiff:
+        args = ("diff", "--no-ext-diff", "--no-textconv", "--no-color", "--submodule=short")
+        pinned = f"{pr.base_sha}...{pr.head}"
+        full = self.git(work, *args, "--patch", pinned)
+        lines, paths = diff_inventory(self.git(work, *args, "--numstat", "-z", pinned))
+        patches = re.split(r"(?m)(?=^diff --git )", full)[1:]
+        if len(patches) != len(paths):
+            raise ReviewError("pinned diff inventory mismatch")
+        if (
+            len(full) <= self.config.prompt_diff_chars
+            and all(len(patch) <= self.config.prompt_file_diff_chars for patch in patches)
+            and not any(data_file(path) for path in paths)
+        ):
+            return ReviewDiff(full, len(full), lines)
+        stat = self.git(
+            work,
+            *args,
+            "--stat",
+            "--stat-width=8192",
+            "--stat-name-width=8192",
+            "--stat-graph-width=10",
+            pinned,
         )
-        if len(diff) > 400_000:
-            raise ReviewError("diff exceeds review size limit")
-        return diff
+        shortened = trim_diff(
+            patches, paths, stat, self.config.prompt_diff_chars, self.config.prompt_file_diff_chars
+        )
+        return ReviewDiff(shortened, len(full), lines)
 
     def fix_commit(self, work: Path, pr: Pull) -> str | None:
         if self.git(work, "rev-parse", "HEAD").strip() != pr.head:
@@ -464,7 +643,13 @@ def issue_ref(url: str, repository: str) -> str:
 
 
 def build_receipt(
-    job: Job, result: dict[str, object], linked: set[str], *, outside: bool, diff_chars: int
+    job: Job,
+    result: dict[str, object],
+    linked: set[str],
+    *,
+    outside: bool,
+    diff_chars: int,
+    prompt_diff_chars: int,
 ) -> tuple[dict[str, object], list[str]]:
     """Bind identity and evidence, deriving required findings from receipt criteria."""
     problems: list[str] = []
@@ -473,7 +658,8 @@ def build_receipt(
             "id": "controller-diff",
             "command": "git diff --no-ext-diff --no-textconv base...head",
             "state": "observed",
-            "result": f"Controller captured {diff_chars} characters of pinned diff.",
+            "result": f"Controller captured {diff_chars} characters of pinned diff; "
+            f"{prompt_diff_chars} characters went into the prompt.",
         }
     ]
     checks = result["checks_run"]
