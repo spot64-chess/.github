@@ -13,6 +13,7 @@ from collections.abc import Iterator
 from dataclasses import replace
 from http.server import ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -2214,7 +2215,7 @@ def test_pinned_prompt_diff_keeps_small_changes_and_summarizes_large_files(tmp_p
         "other.lock",
     )
     for name in data_paths:
-        (work / name).write_text("data-head\n" + "data\n" * 20 + "data-tail\n")
+        (work / name).write_text("data-head\n" + "data\n" * 120 + "data-tail\n")
     (work / "large.py").write_text("source-head\n" + "x" * 1000 + "\n" + "source-tail\n")
     (work / "tiny.py").write_text("tiny-change\n")
     (work / "binary.bin").write_bytes(b"\0binary")
@@ -2227,7 +2228,7 @@ def test_pinned_prompt_diff_keeps_small_changes_and_summarizes_large_files(tmp_p
     full = trees.git(work, "diff", f"{base}...{head}")
     per_file = Worktrees(replace(cfg, prompt_file_diff_chars=600)).diff(pr, work)
     assert per_file.full_chars == len(full)
-    assert per_file.changed_lines == 2 + len(data_paths) * 22 + 3 + 1
+    assert per_file.changed_lines == 2 + len(data_paths) * 122 + 3 + 1
     for name in data_paths:
         assert f"{name} | " in per_file.prompt
     assert "large.py | " in per_file.prompt
@@ -2319,3 +2320,184 @@ def test_omp_time_limit_stop(
     budget = review.review_budget(cfg, 0)
     with pytest.raises(ReviewError, match=f"review stopped at the {budget.timeout:,} s time limit"):
         invoke(cfg, cfg.models[0], tmp_path, "fixture", lambda: False, outside=False, budget=budget)
+
+
+def test_pinned_diff_handles_both_file_type_changes(tmp_path: Path) -> None:
+    local_fixture(tmp_path)
+    work = tmp_path / "repo"
+    cfg = config(tmp_path)
+    trees = Worktrees(cfg)
+    regular, link = work / "regular.txt", work / "link.txt"
+    regular.write_text("old\nregular\n")
+    link.symlink_to("original-target")
+    (work / "old name.txt").write_text("rename unchanged\n")
+    trees.git(work, "add", ".")
+    trees.git(work, "commit", "-m", "base types")
+    base = trees.git(work, "rev-parse", "HEAD").strip()
+    regular.unlink()
+    regular.symlink_to("new-target")
+    link.unlink()
+    link.write_text("new regular\n")
+    (work / "old name.txt").rename(work / "new name.txt")
+    trees.git(work, "add", "-A")
+    trees.git(work, "commit", "-m", "type changes")
+    head = trees.git(work, "rev-parse", "HEAD").strip()
+    item = raw(head)
+    item["base"] = {"ref": "main", "sha": base}
+    pr = Pull.from_api(REPO, item)
+    full = trees.git(work, "diff", f"{base}...{head}")
+    assert full.count("diff --git a/regular.txt b/regular.txt") == 2
+    assert full.count("diff --git a/link.txt b/link.txt") == 2
+    diff = trees.diff(pr, work)
+    assert diff.prompt == full
+    assert diff.full_chars == len(full) and diff.changed_lines == 5
+    trimmed = Worktrees(replace(cfg, prompt_file_diff_chars=220)).diff(pr, work)
+    assert trimmed.changed_lines == 5 and trimmed.full_chars == len(full)
+    assert "regular.txt | " in trimmed.prompt and "link.txt | " in trimmed.prompt
+    assert "old name.txt" in trimmed.prompt and "new name.txt" in trimmed.prompt
+
+
+def test_small_package_json_diff_is_not_shortened(tmp_path: Path) -> None:
+    local_fixture(tmp_path)
+    work = tmp_path / "repo"
+    trees = Worktrees(config(tmp_path))
+    package = work / "package.json"
+    package.write_text('{\n  "name": "fixture"\n}\n')
+    trees.git(work, "add", ".")
+    trees.git(work, "commit", "-m", "package")
+    base = trees.git(work, "rev-parse", "HEAD").strip()
+    package.write_text('{\n  "private": true,\n  "name": "fixture"\n}\n')
+    trees.git(work, "commit", "-am", "small package change")
+    head = trees.git(work, "rev-parse", "HEAD").strip()
+    item = raw(head, fork=True)
+    item["base"] = {"ref": "main", "sha": base}
+    diff = trees.diff(Pull.from_api(REPO, item), work)
+    full = trees.git(work, "diff", f"{base}...{head}")
+    assert diff.prompt == full
+    assert '+  "private": true' in diff.prompt
+    assert diff.changed_lines == 1
+
+
+@pytest.mark.parametrize("outside", [False, True])
+def test_large_data_excerpt_keeps_changed_lines_and_counts_omissions(
+    tmp_path: Path, outside: bool
+) -> None:
+    local_fixture(tmp_path)
+    work = tmp_path / "repo"
+    trees = Worktrees(replace(config(tmp_path), prompt_file_diff_chars=400))
+    data = work / "data.jsonl"
+    context = '"context-' + "x" * 280 + '"\n'
+    data.write_text(context * 8)
+    trees.git(work, "add", ".")
+    trees.git(work, "commit", "-m", "data")
+    base = trees.git(work, "rev-parse", "HEAD").strip()
+    data.write_text(context * 4 + '"new-entry"\n' + context * 4)
+    trees.git(work, "commit", "-am", "one data addition")
+    head = trees.git(work, "rev-parse", "HEAD").strip()
+    item = raw(head, fork=outside)
+    item["base"] = {"ref": "main", "sha": base}
+    diff = trees.diff(Pull.from_api(REPO, item), work)
+    full = trees.git(work, "diff", f"{base}...{head}")
+    assert diff.full_chars == len(full) > 400 >= len(diff.prompt)
+    assert diff.changed_lines == 1
+    assert '+"new-entry"' in diff.prompt and "@@" in diff.prompt
+    assert "context-" not in diff.prompt
+    assert f"Diff shortened; {len(full.splitlines()) - 2} diff lines omitted" in diff.prompt
+    assert ("read/grep" in diff.prompt) == (not outside)
+    assert ("worktree" in diff.prompt) == (not outside)
+
+
+def test_successful_agent_exit_in_last_poll_window_is_not_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("bot.review.agent_command", lambda cfg, args: args)
+    exe = tmp_path / "fake-omp"
+    transcript = verdict()
+    exe.write_text(f"#!/usr/bin/env python3\nprint({transcript!r})\n")
+    exe.chmod(0o700)
+    cfg = replace(config(tmp_path), omp=str(exe), timeout=1)
+    process: subprocess.Popen[bytes] | None = None
+    initial = True
+
+    def spawn(*args: Any, **kwargs: Any) -> subprocess.Popen[bytes]:
+        nonlocal process
+        process = subprocess.Popen(*args, **kwargs)
+        return process
+
+    def clock() -> float:
+        nonlocal initial
+        if initial:
+            initial = False
+            return 0
+        assert process is not None
+        return 2 if process.poll() == 0 else 0
+
+    def finish(_: float) -> None:
+        assert process is not None
+        process.wait(timeout=5)
+
+    monkeypatch.setattr(
+        review, "subprocess", SimpleNamespace(Popen=spawn, TimeoutExpired=subprocess.TimeoutExpired)
+    )
+    monkeypatch.setattr(review, "time", SimpleNamespace(monotonic=clock, sleep=finish))
+    assert (
+        invoke(
+            cfg,
+            cfg.models[0],
+            tmp_path,
+            "fixture",
+            lambda: False,
+            outside=False,
+            budget=review.review_budget(cfg, 0),
+        )
+        == transcript + "\n"
+    )
+
+
+@pytest.mark.parametrize("stop", ["cost", "time"])
+def test_fix_stop_preserves_named_error_and_published_review(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stop: str
+) -> None:
+    monkeypatch.setattr("bot.review.agent_command", lambda cfg, args: args)
+    base, head = local_fixture(tmp_path)
+    exe = tmp_path / "fake-omp"
+    event = json.dumps(
+        {
+            "type": "message_end",
+            "message": {"role": "assistant", "usage": {"cost": {"total": 1.2}}},
+        }
+    )
+    action = (
+        f" print({event!r}); sys.exit(3)\n"
+        if stop == "cost"
+        else " print('Error: --max-time reached', file=sys.stderr); sys.exit(1)\n"
+    )
+    exe.write_text(
+        "#!/usr/bin/env python3\nimport sys\n"
+        "if 'edit' in sys.argv[sys.argv.index('--tools') + 1].split(','):\n"
+        + action
+        + f"print({verdict('blocking')!r})\n"
+    )
+    exe.chmod(0o700)
+    cfg = replace(config(tmp_path), omp=str(exe), fix_enabled=True)
+    item = raw(head)
+    item["base"] = {"ref": "main", "sha": base}
+    gh = FakeGitHub(cfg, item)
+    queue = Queue(tmp_path / "queue")
+    queue.ingest(
+        "delivery",
+        "pull_request",
+        {"action": "opened", "repository": {"full_name": REPO}, "pull_request": item},
+        cfg.repositories,
+    )
+    job = queue.claim()
+    assert job
+    Worker(cfg, queue, FakeClient(gh, cfg, head)).run_job(job)  # type: ignore[arg-type]
+    expected = (
+        "fix stopped at the $1.00 cost cap ($1.20 spent; budget for 2 changed lines)"
+        if stop == "cost"
+        else "fix stopped at the 11 s time limit"
+    )
+    assert queue.status()["last_runs"][0]["detail"] == f"post-review: {expected}"
+    statuses = [data for path, data in gh.writes if "/statuses/" in path]
+    assert len(statuses) == 1 and statuses[0]["state"] == "failure"

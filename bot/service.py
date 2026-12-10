@@ -293,7 +293,8 @@ class Worker:
             except Exception as exc:
                 # A failed auto-merge or repair must not overwrite an observed
                 # review verdict with error.
-                raise PublishedReviewError(type(exc).__name__) from exc
+                detail = str(exc)[:140] if isinstance(exc, ReviewError) else type(exc).__name__
+                raise PublishedReviewError(detail) from exc
 
     def run_job(self, job: Job) -> None:
         try:
