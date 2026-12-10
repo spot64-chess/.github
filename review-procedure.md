@@ -72,6 +72,8 @@ Spot64Bot titles its comment `## Spot64Bot review: PASS`, or `FAIL` when there a
 ## Spot64Bot review: <PASS | FAIL>
 Reviewed `<short head sha>` under the organisation review procedure (`<short procedure commit>`) · <reviewing model> · author model: <model>
 
+**Touches code-owner paths:** a code owner's approval is required, and Spot64Bot will not merge this pull request.   (only when CODEOWNERS paths are touched)
+
 | Blocking | Should fix | Issues closed but not fully met | Suggestions |
 |---|---|---|---|
 | <n> | <n> | <n> | <n> |
