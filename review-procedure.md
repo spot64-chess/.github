@@ -33,12 +33,13 @@ Tom's reviews follow the same procedure.
    | For each new error or exception type, find every caller of the code that raises it (`git grep`) and check that each one still catches it. Run one probe of the path that used to work on the base and on the head. | An uncaught exception can turn a skipped lesson into a 503. |
    | Name every group of players the change affects (with or without a local model, engines without a capability, desktop or web) and state what each one sees before and after, from a run on the base and on the head. | Regressions affecting only specific player groups. |
    | For benchmark or measurement changes: the run records its commit, uncommitted changes, configuration digest and engine binary and network digests; resuming checks the run's identity; the summary recomputes from the raw records ([spot64 guardrail 6](https://github.com/spot64-chess/spot64/blob/main/CONTRIBUTING.md#saved-data-and-migrations)). | Invalid measurement comparisons and stale results. |
-   | Check every acceptance criterion of the issues in `Closes #…`. An unmet one is a finding: finish it, or change `Closes` to `Refs` and narrow the issue. | Incomplete acceptance criteria. |
+   | Check every acceptance criterion of the issues in `Closes #…`. An unmet one is Blocking; an unverified one is Should fix. | Incomplete acceptance criteria. |
 
 5. **Rules.** Check the change against the [rules for working across machines](CONTRIBUTING.md#rules) and the repository's own rules: for `spot64`, its [engineering guardrails](https://github.com/spot64-chess/spot64/blob/main/CONTRIBUTING.md#engineering-guardrails) (1–32).
 6. **Checks.** Run only checks that can fail ([rule 9](CONTRIBUTING.md#rules)): the changed test files and Ruff on touched files; in `spot64` also `mypy --strict` on touched `src/` files, and frontend checks only when `apps/spot64-web` changed. Read CI's results on the head commit (`gh api repos/<repo>/commits/<head>/check-runs`) instead of rerunning what CI covers.
 7. **Write the review** as one pull request comment in the format below. Write to the author in plain language. Severity is user impact.
    - **Blocking** means a demonstrated regression or a broken guardrail, with the probe that reproduces it. A problem that only appears after an operator changes configuration mid-session, and that is already documented as a limitation, is "Should fix", not "Blocking".
+   - Every unmet acceptance criterion of an issue the pull request closes (`Closes`, `Fixes` or `Resolves #N`) is Blocking: "Closes #N: '<criterion>' is not met (<evidence>). Finish it, or change Closes to Refs and narrow the issue." Every unverified criterion is Should fix, until evidence is provided or the issue is narrowed.
    - Every "Checked and fine" item names the probe or command and its result. A review without probes doesn't count.
    - Say when a claim rests on documentation rather than a run.
    - Never mention a person or bot with `@` outside a code span.
@@ -66,23 +67,24 @@ Large pull requests can be split into slices with one reviewer per slice. Each r
 
 ## Review comment format
 
-Spot64Bot titles its comment `## Spot64Bot review: PASS`, or `FAIL` when there are blocking findings; a human reviewer uses `## Review: PASS` or `## Review: FAIL`. Blocking, Should fix and Issues closed but not fully met appear only when they have items, and stay open. Suggestions, Checked and fine, Checks run and Limitations are collapsed, titled with their count and left out when empty; the receipt and the audit record are collapsed too. Close every `<details>` with `</details>`, as in the Suggestions example.
+Spot64Bot titles its comment `## Spot64Bot review: PASS`, or `FAIL` when there are blocking findings; a human reviewer uses `## Review: PASS` or `## Review: FAIL`. Under the summary, write one acceptance-criteria count per issue the pull request closes (Spot64Bot builds this from its receipt). Blocking and Should fix appear only when they have items, and stay open. Suggestions, Checked and fine, Checks run and Limitations are collapsed, titled with their count and left out when empty; the receipt and the audit record are collapsed too. Close every `<details>` with `</details>`, as in the Suggestions example.
 
 ````text
 ## Spot64Bot review: <PASS | FAIL>
 Reviewed `<short head sha>` under the organisation review procedure (`<short procedure commit>`) · <reviewing model> · author model: <model>
 
+**Closes #N:** <met> of <total> acceptance criteria met, <k> unverified.  (only for issues the pull request closes)
+
 **Touches code-owner paths:** a code owner's approval is required, and Spot64Bot will not merge this pull request.   (only when CODEOWNERS paths are touched)
 
-| Blocking | Should fix | Issues closed but not fully met | Suggestions |
-|---|---|---|---|
-| <n> | <n> | <n> | <n> |
+| Blocking | Should fix | Suggestions |
+|---|---|---|
+| <n> | <n> | <n> |
 
 ### Blocking
 - <file:line: what the players affected see; the probe and its output>
 
 ### Should fix
-### Issues closed but not fully met
 
 <details><summary>Suggestions (<n>)</summary>
 

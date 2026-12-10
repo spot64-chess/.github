@@ -33,7 +33,6 @@ PROMPTS = Path(__file__).parent / "prompts"
 SECTIONS = (
     "blocking",
     "should_fix",
-    "issues_unmet",
     "suggestions",
     "checked_fine",
     "checks_run",
@@ -94,8 +93,6 @@ def parse_verdict(output: str) -> dict[str, object]:
             raise ReviewError("invalid verdict section")
     if (result["verdict"] == "blocking") != bool(result["blocking"]):
         raise ReviewError("inconsistent blocking verdict")
-    if result["verdict"] == "pass" and result["issues_unmet"]:
-        raise ReviewError("pass conflicts with unmet issue")
     if result["receipt"] is not None:
         object_dict(result["receipt"])
     return result
@@ -464,7 +461,7 @@ def review_prompt(
 def build_receipt(
     job: Job, result: dict[str, object], linked: set[str], *, outside: bool, diff_chars: int
 ) -> tuple[dict[str, object], list[str]]:
-    """Bind identity and command evidence in the controller, not the model."""
+    """Bind identity and command evidence, and add unverified criteria to Should fix."""
     problems: list[str] = []
     commands = [
         {
@@ -523,6 +520,17 @@ def build_receipt(
         "limitations": [" ".join(str(s).split()) for s in limitations],
     }
     inspection = inspect_receipt(receipt, repository=job.repo, head=job.head, linked_issues=linked)
+    if not problems and not inspection.problems:
+        should_fix = result["should_fix"]
+        assert isinstance(should_fix, list)
+        for issue in issues:
+            number = str(issue["url"]).rsplit("/", 1)[-1]
+            for criterion in objects(issue["criteria"]):
+                if criterion["outcome"] == "unverified":
+                    should_fix.append(
+                        f"Closes #{number}: '{criterion['criterion']}' is unverified. "
+                        "Provide evidence, or change Closes to Refs and narrow the issue."
+                    )
     return receipt, problems + inspection.problems
 
 
@@ -561,7 +569,6 @@ def comment(
             (
                 "Blocking",
                 "Should fix",
-                "Issues closed but not fully met",
                 "Suggestions",
                 "Checked and fine",
                 "Checks run",
@@ -570,13 +577,22 @@ def comment(
             strict=True,
         )
     )
-    counted = SECTIONS[:4]
+    counted = SECTIONS[:3]
     link = f"https://github.com/spot64-chess/.github/blob/{procedure}/review-procedure.md"
     parts = [
         f"## Spot64Bot review: {'PASS' if result['verdict'] == 'pass' else 'FAIL'}",
         f"Reviewed `{job.head[:7]}` under the [organisation review procedure]({link}) "
         f"(`{procedure[:7]}`) · {model} · author model: {author_model}",
     ]
+    for issue in objects(receipt["linked_issues"]):
+        number = str(issue["url"]).rsplit("/", 1)[-1]
+        criteria = objects(issue["criteria"])
+        met = sum(c["outcome"] == "met" for c in criteria)
+        unverified = sum(c["outcome"] == "unverified" for c in criteria)
+        parts.append(
+            f"**Closes #{number}:** {met} of {len(criteria)} acceptance criteria met, "
+            f"{unverified} unverified."
+        )
     if outside:
         parts.append("Read-only outside-contributor review: no code execution or auto-merge.")
     if owned:
@@ -590,10 +606,10 @@ def comment(
         "| " + " | ".join(str(len(items(k))) for k in counted) + " |"
     )
     # Findings that need action stay open, and only when there are any.
-    for key in SECTIONS[:3]:
+    for key in SECTIONS[:2]:
         if entries := items(key):
             parts += [f"### {titles[key]}", "\n".join(entries)]
-    for key in SECTIONS[3:]:
+    for key in SECTIONS[2:]:
         if entries := items(key):
             parts += collapsed(f"{titles[key]} ({len(entries)})", "\n".join(entries))
     # The receipt is long, and nothing reads it back from the comment.
