@@ -123,6 +123,8 @@ Tom (`Mathews-Tom`) looks after the organisation's rules ([Governance](GOVERNANC
 
 `CODEOWNERS` makes every change to these files need Tom's approval. To propose a change, open an issue in this repository titled `Rule change: …` that gives the failure it comes from, the exact change, what it prevents and what it costs. Tom decides on the issue and makes the change.
 
+A change only to `bot/` (the service's code, tests and setup scripts) needs no `Rule change:` issue; Tom's request on an issue or on the pull request is enough. This does not cover the review procedure, the prompts in `bot/prompts/`, this file, `scripts/` or `.github/`, which keep the issue. Spot64Bot still reviews the pull request. If that review ends in `error` (for example a session output limit or a timeout) after one retry, a review of the same head in a fresh session under the [review procedure](review-procedure.md), posted on the pull request with its probes, counts as the independent review, and Tom merges with admin rights with a note on the pull request.
+
 ## Checks in this repository
 
 `uv run ruff check .`, `uv run ruff format --check .` and `uv run pytest` cover the coordination tool and Spot64Bot. CI runs them as the `Gate` check.
