@@ -177,7 +177,8 @@ def test_status_default_never_discovers_private_sources(
     message = capsys.readouterr().out
     private_ids = [c.id for c in campaigns.registry(True) if c.visibility == "private"]
     assert all(c not in message for c in private_ids)
-    assert all("/.github/" in c or "/website/" in c for c in calls)
+    # The website repository is private, so the public status never reads it.
+    assert calls and all("/.github/" in c for c in calls)
 
 
 def test_public_collector_rejects_every_private_campaign(tmp_path: Path) -> None:
@@ -254,12 +255,6 @@ def test_unavailable_fetch_is_partial_independently_of_bounded_sampling() -> Non
     assert any("1 requested logs unreadable" in line for line in coverage)
 
 
-@pytest.mark.parametrize(("text", "code"), [("", 2), ("PENDING: foo", 0), ("UNAVAILABLE: foo", 0)])
-def test_site_unverified_is_partial(text: str, code: int) -> None:
-    site = next(c for c in campaigns.registry() if c.id == "deployed-docs")
-    assert campaigns.site_report(site, text, code)[2]
-
-
 @pytest.mark.parametrize(
     "argv",
     [
@@ -316,15 +311,9 @@ def test_known_issue_matching_and_actionable_cap(monkeypatch: pytest.MonkeyPatch
     assert "7 omitted" in text
 
 
-def test_site_issue_match_exact_fingerprint_and_stable_across_revisions(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    site = next(c for c in campaigns.registry() if c.id == "deployed-docs")
-    source = f"STALE: product: deployed {'a' * 40}; expected {'b' * 40}"
-    other = f"STALE: product: deployed {'c' * 40}; expected {'d' * 40}"
-    findings = campaigns.site_report(site, source, 1)[1]
-    assert findings[0].fingerprint == campaigns.site_report(site, other, 1)[1][0].fingerprint
-    url = "https://github.com/spot64-chess/website/issues/12"
+def test_issue_match_needs_the_exact_fingerprint(monkeypatch: pytest.MonkeyPatch) -> None:
+    findings = [campaigns.Finding(campaigns.stable_key("ci:retry", "ci.yml", "Python"), "inspect")]
+    url = "https://github.com/spot64-chess/spot64/issues/12"
     fingerprint = findings[0].fingerprint
     monkeypatch.setattr(
         campaigns,
@@ -334,7 +323,7 @@ def test_site_issue_match_exact_fingerprint_and_stable_across_revisions(
             {"html_url": url + "3", "body": f"{fingerprint}-other"},
         ],
     )
-    tracked, _, partial = campaigns.track_findings(findings, "website")
+    tracked, _, partial = campaigns.track_findings(findings, "spot64")
     assert not partial
     assert tracked[0].known and tracked[0].links == (url,)
 
