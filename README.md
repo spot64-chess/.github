@@ -51,13 +51,15 @@ Public-repository scope is the default; links to dependencies outside that scope
 [`scripts/advisory_campaigns.json`](scripts/advisory_campaigns.json) lists the
 commands, owners, scope, cadence, execution location and destination of findings.
 The [weekly advisory workflow](.github/workflows/advisory-campaigns.yml) runs on
-Monday at 06:38 UTC (or by manual dispatch on `main`), reports CI reliability,
-architecture/UI coverage, deployed documentation and live release-link health,
-and retains a bounded public report per campaign for 30 days. It checks out only
-public default branches; it neither deploys nor changes repository state.
-The existing daily Pages workflow stays independent. Governance drift and
-the maintenance briefing remain maintainer-local because their sources require
-maintainer access; the briefing already records its last successful collection.
+Monday at 06:38 UTC (or by manual dispatch on `main`), reports CI reliability
+and architecture/UI coverage, and retains a bounded public report per campaign
+for 30 days. It checks out only public default branches; it neither deploys nor
+changes repository state. The website repository is private, so its checks are
+maintainer-local: run the live release-link check from a website checkout, and
+`status --include-private` reads its daily validation schedule. Governance drift
+and the maintenance briefing remain maintainer-local because their sources
+require maintainer access; the briefing already records its last successful
+collection.
 
 ```sh
 uv run python -m scripts.advisory_campaigns status

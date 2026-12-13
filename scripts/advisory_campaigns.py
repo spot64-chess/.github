@@ -292,7 +292,7 @@ def public_links(text: str) -> tuple[str, ...]:
         sorted(
             set(
                 re.findall(
-                    r"https://github\.com/spot64-chess/(?:spot64|website|\.github)/"
+                    r"https://github\.com/spot64-chess/(?:spot64|\.github)/"
                     r"(?:issues/\d+|actions/runs/\d+(?:/job/\d+)?)",
                     text,
                 )
@@ -501,43 +501,6 @@ def architecture_report(text: str) -> tuple[list[str], list[Finding], bool]:
     return coverage, findings, partial
 
 
-def site_report(campaign: Campaign, text: str, code: int) -> tuple[list[str], list[Finding], bool]:
-    findings = []
-    partial = code == 2
-    for line in text.splitlines():
-        state, _, detail = line.partition(": ")
-        if state in {"UNAVAILABLE", "PENDING"}:
-            partial = True
-        elif state in {"STALE", "MISSED", "FAILED", "MISSING", "INVALID_LINK"}:
-            # Public check output is derived from trusted main and public GitHub metadata.
-            # Do not republish arbitrary URLs or source text in diagnostic messages.
-            stable = re.sub(r"\b[0-9a-f]{40}\b", "<revision>", line)
-            stable = re.sub(r"\d{4}-\d{2}-\d{2}T[\d:.+-]+", "<time>", stable)
-            # Normalise release versions, as a recurring stale link is the same finding.
-            stable = re.sub(r"\bv\d+\.\d+\.\d+(?:-[\w.]+)?\b", "<version>", stable)
-            terms: tuple[str, ...] = ()
-            if campaign.id == "deployed-docs" and state in {"MISSED", "FAILED"}:
-                terms = ("pages", "schedule" if state == "MISSED" else "failed")
-            elif campaign.id == "release-links" and state == "INVALID_LINK":
-                terms = ("release", "invalid link")
-            findings.append(
-                Finding(
-                    stable_key(campaign.id, stable),
-                    f"{state}: inspect the registered public check for this observation.",
-                    public_links(detail),
-                    title_terms=terms,
-                )
-            )
-    if code == 1 and not findings:
-        findings.append(
-            Finding(
-                campaign.id,
-                "Report found a defect; rerun the registered command to inspect the evidence.",
-            )
-        )
-    return [f"Source report exit: {code}; 0=current, 1=findings, 2=unverified."], findings, partial
-
-
 def render_report(
     campaign: Campaign,
     coverage: list[str],
@@ -611,8 +574,6 @@ def collect_public(campaign_id: str, checkout_root: Path, output: Path) -> int:
             coverage, findings, partial = reliability_report(result.stdout)
         elif campaign.id == "architecture-ui" and result.returncode == 0:
             coverage, findings, partial = architecture_report(result.stdout)
-        elif campaign.repo == "website" and result.returncode in (0, 1, 2):
-            coverage, findings, partial = site_report(campaign, result.stdout, result.returncode)
         else:
             raise ValueError("source report failed")
         if campaign.id != "architecture-ui":

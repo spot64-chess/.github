@@ -14,25 +14,18 @@
     "findings": "Public advisory run artifact (stable report IDs and existing issue links)."
   },
   {
-    "id": "deployed-docs", "repo": "website", "visibility": "public",
-    "location": "scheduled", "cadence_days": 7, "grace_days": 2,
-    "command": ["python", "scripts/deployment.py"],
-    "scope": "Public deployed receipt, manifest and Pages history; does not deploy.",
-    "findings": "Public advisory run artifact."
-  },
-  {
-    "id": "release-links", "repo": "website", "visibility": "public",
-    "location": "scheduled", "cadence_days": 7, "grace_days": 2,
+    "id": "release-links", "repo": "website", "visibility": "private",
+    "location": "maintainer on-demand", "cadence_days": 7, "grace_days": 2,
     "command": ["python", "scripts/validate.py", "--live-releases"],
-    "scope": "Build local docs from trusted spot64 main first; check live public release metadata, not assets. Also run after Stable promotion.",
-    "findings": "Public advisory run artifact."
+    "scope": "From an authorised website checkout, build local docs from trusted spot64 main first; check live public release metadata, not assets. Also run after Stable promotion.",
+    "findings": "Local maintainer report."
   },
   {
-    "id": "pages-deployment", "repo": "website", "visibility": "public",
+    "id": "website-validation", "repo": "website", "visibility": "private",
     "location": "existing schedule", "cadence_days": 1, "grace_days": 1,
     "workflow": "pages.yml",
-    "scope": "Existing daily Pages schedule and its offline validation; observe run history only.",
-    "findings": "Existing Pages Actions history."
+    "scope": "Existing daily website validation schedule (builds and checks the site; deploys nothing); observe run history only.",
+    "findings": "Private website Actions history."
   },
   {
     "id": "governance-drift", "repo": ".github", "visibility": "public",
