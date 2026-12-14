@@ -314,9 +314,10 @@ class Worker:
             self.queue.finish(job, "error", f"post-review: {exc}")
             log("post_review_error", job=job.id, reason=str(exc))
         except RateLimited:
-            if job.attempts < 5:
+            limited = self.queue.rate_limited(job)
+            if limited < 5:
                 self.queue.finish(
-                    job, "queued", "provider rate limited", min(1800, 60 * 2 ** (job.attempts - 1))
+                    job, "queued", "provider rate limited", min(1800, 60 * 2 ** (limited - 1))
                 )
                 return
             self.fail(job, "provider retry limit")
@@ -326,6 +327,12 @@ class Worker:
             self.fail(job, type(exc).__name__)
 
     def fail(self, job: Job, reason: str) -> None:
+        if self.cancelled(job):
+            # A review restarted, superseded or stopped while it ran: the error
+            # is not the pull request's, and its row is already handled.
+            self.queue.finish(job, "queued" if self.stop.is_set() else "cancelled", reason)
+            log("job_cancelled", job=job.id, reason=reason)
+            return
         if job.kind == "review":
             try:
                 self.require_current(job)

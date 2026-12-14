@@ -151,6 +151,71 @@ def test_draft_retarget_reviews_again_when_ready(tmp_path: Path) -> None:
     assert again and again.id == done.id
 
 
+def test_retargets_leave_the_rate_limit_retries_intact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg = config(tmp_path)
+    gh = FakeGitHub(cfg, raw())
+    queue = Queue(tmp_path / "queue")
+    worker = Worker(cfg, queue, FakeClient(gh, cfg, HEAD))  # type: ignore[arg-type]
+
+    def limited(job: Job) -> None:
+        raise RateLimited
+
+    monkeypatch.setattr(worker, "review", limited)
+
+    def claim() -> Job:
+        with queue.connect() as db:
+            db.execute("UPDATE jobs SET due=0")
+        job = queue.claim()
+        assert job
+        return job
+
+    def outcome() -> tuple[str, str]:
+        runs = queue.status()["last_runs"]
+        assert isinstance(runs, list)
+        return runs[0]["state"], runs[0]["detail"]
+
+    queue.ingest("open", "pull_request", event(HEAD), cfg.repositories)
+    for n in range(5):
+        queue.finish(claim(), "done")
+        queue.ingest(f"base-{n}", "pull_request", retarget(HEAD), cfg.repositories)
+    # Six claims, yet the first rate limit still backs off rather than failing.
+    for _ in range(4):
+        worker.run_job(claim())
+        assert outcome() == ("queued", "provider rate limited")
+    worker.run_job(claim())
+    assert outcome() == ("error", "provider retry limit")
+    # Queued again on a new base, the review has its full retries again.
+    queue.ingest("base-again", "pull_request", retarget(HEAD), cfg.repositories)
+    worker.run_job(claim())
+    assert outcome() == ("queued", "provider rate limited")
+
+
+def test_restarted_review_error_is_not_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cfg = config(tmp_path)
+    gh = FakeGitHub(cfg, raw())
+    queue = Queue(tmp_path / "queue")
+    worker = Worker(cfg, queue, FakeClient(gh, cfg, HEAD))  # type: ignore[arg-type]
+    queue.ingest("open", "pull_request", event(HEAD), cfg.repositories)
+    job = queue.claim()
+    assert job
+
+    def fails_after_retarget(job: Job) -> None:
+        queue.ingest("base", "pull_request", retarget(HEAD), cfg.repositories)
+        raise ReviewError("OMP exited with code 1")
+
+    monkeypatch.setattr(worker, "review", fails_after_retarget)
+    worker.run_job(job)
+    assert not gh.writes
+    events = [json.loads(line)["event"] for line in capsys.readouterr().out.splitlines()]
+    assert events == ["job_cancelled"]
+    again = queue.claim()
+    assert again and again.id == job.id
+
+
 def test_policy_waits_for_a_pending_review_of_the_head(tmp_path: Path) -> None:
     cfg = config(tmp_path)
     gh = FakeGitHub(cfg, raw())

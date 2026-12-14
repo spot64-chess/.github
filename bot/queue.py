@@ -90,6 +90,8 @@ class Queue:
                     job_id INTEGER, attempt INTEGER, model TEXT, phase TEXT,
                     stdout_path TEXT, stderr_path TEXT, receipt_problems TEXT NOT NULL DEFAULT '[]',
                     PRIMARY KEY(job_id,attempt,model,phase));
+                CREATE TABLE IF NOT EXISTS rate_limits(
+                    job_id INTEGER PRIMARY KEY, count INTEGER NOT NULL);
                 CREATE TABLE IF NOT EXISTS cleanup_errors(
                     id INTEGER PRIMARY KEY, job_id INTEGER, attempt INTEGER,
                     detail TEXT, created REAL);
@@ -208,6 +210,18 @@ class Queue:
                         f"AND head=? AND kind='review' AND state IN {states}",
                         (repo, number, head),
                     )
+                if kind == "review" and (
+                    replay
+                    or data.get("action") in ("reopened", "ready_for_review")
+                    or base_changed(event, data)
+                ):
+                    # A review queued again starts with its full rate-limit retries;
+                    # attempts keeps counting claims, so it cannot be the budget.
+                    db.execute(
+                        "DELETE FROM rate_limits WHERE job_id IN (SELECT id FROM jobs "
+                        "WHERE repo=? AND number=? AND head=? AND kind='review')",
+                        (repo, number, head),
+                    )
                 # Many check-run, suite and workflow events refer to the same
                 # head; one queued policy reconciliation covers them.
                 if (
@@ -232,6 +246,16 @@ class Queue:
                 "AND state IN ('queued','running','restart')",
                 (repo, number, current),
             )
+
+    def rate_limited(self, job: Job) -> int:
+        """Count a provider rate limit for this review; return the count so far."""
+        with self.connect() as db:
+            row = db.execute(
+                "INSERT INTO rate_limits VALUES(?,1) ON CONFLICT(job_id) "
+                "DO UPDATE SET count=count+1 RETURNING count",
+                (job.id,),
+            ).fetchone()
+            return int(row[0])
 
     def review_pending(self, job: Job) -> bool:
         """Another review of this head is queued, running or restarting."""
