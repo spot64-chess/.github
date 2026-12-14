@@ -24,15 +24,28 @@ class Job:
     attempts: int
 
 
+def base_changed(event: str, data: dict[str, object]) -> bool:
+    """A pull request was retargeted; its review and merge check used the old base."""
+    return (
+        event == "pull_request"
+        and data.get("action") == "edited"
+        and "base" in object_dict(data.get("changes") or {})
+    )
+
+
 def route(event: str, data: dict[str, object]) -> list[tuple[int, str, str]]:
     action = data.get("action")
-    if event == "pull_request" and action in (
-        "opened",
-        "synchronize",
-        "reopened",
-        "ready_for_review",
-        "converted_to_draft",
-        "closed",
+    if event == "pull_request" and (
+        action
+        in (
+            "opened",
+            "synchronize",
+            "reopened",
+            "ready_for_review",
+            "converted_to_draft",
+            "closed",
+        )
+        or base_changed(event, data)
     ):
         pr = object_dict(data["pull_request"])
         head = str(object_dict(pr["head"])["sha"])
@@ -94,7 +107,7 @@ class Queue:
 
     def recover(self) -> None:
         with self.connect() as db:
-            db.execute("UPDATE jobs SET state='queued' WHERE state='running'")
+            db.execute("UPDATE jobs SET state='queued' WHERE state IN ('running','restart')")
 
     def delivery_seen(self, delivery: str) -> bool:
         with self.connect() as db:
@@ -155,16 +168,27 @@ class Queue:
                     # Delayed webhooks cannot cancel a newer unrelated head.
                     db.execute(
                         "UPDATE jobs SET state='cancelled' WHERE repo=? AND number=? "
-                        "AND head=? AND state IN ('queued','running')",
+                        "AND head=? AND state IN ('queued','running','restart')",
                         (repo, number, data.get("before")),
                     )
                 if kind == "cancel":
                     db.execute(
                         "UPDATE jobs SET state='cancelled' WHERE repo=? AND number=? "
-                        "AND state IN ('queued','running')",
+                        "AND state IN ('queued','running','restart')",
                         (repo, number),
                     )
                     kind = "policy"
+                if kind == "review" and not replay and base_changed(event, data):
+                    # Review this head again against the new base, whatever the
+                    # earlier review's state. A running review is cancelled and
+                    # queued again when its worker finishes, so one head never
+                    # has two reviews running at once.
+                    db.execute(
+                        "UPDATE jobs SET state=CASE WHEN state IN ('running','restart') "
+                        "THEN 'restart' ELSE 'queued' END, due=0, detail='' "
+                        "WHERE repo=? AND number=? AND head=? AND kind='review'",
+                        (repo, number, head),
+                    )
                 if kind == "review" and (
                     replay or data.get("action") in ("reopened", "ready_for_review")
                 ):
@@ -195,7 +219,7 @@ class Queue:
         with self.connect() as db:
             db.execute(
                 "UPDATE jobs SET state='cancelled' WHERE repo=? AND number=? AND head<>? "
-                "AND state IN ('queued','running')",
+                "AND state IN ('queued','running','restart')",
                 (repo, number, current),
             )
 
@@ -240,6 +264,9 @@ class Queue:
             db.execute(
                 "UPDATE jobs SET state=?,detail=?,due=? WHERE id=? AND state='running'",
                 (state, detail, time.time() + delay, job.id),
+            )
+            db.execute(
+                "UPDATE jobs SET state='queued', due=0 WHERE id=? AND state='restart'", (job.id,)
             )
 
     def fix_round(self, repo: str, number: int) -> int | None:

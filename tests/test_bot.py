@@ -102,6 +102,74 @@ def event(head: str, action: str = "opened", **extra: object) -> dict[str, objec
     return {"action": action, "repository": {"full_name": REPO}, "pull_request": raw(head), **extra}
 
 
+def retarget(head: str) -> dict[str, object]:
+    return event(
+        head, "edited", changes={"base": {"ref": {"from": "feat/0-parent"}, "sha": {"from": OLD}}}
+    )
+
+
+def test_retarget_reviews_the_head_again_without_overlap(tmp_path: Path) -> None:
+    q = Queue(tmp_path / "q")
+    allow = frozenset({REPO})
+    q.ingest("open", "pull_request", event(OLD), allow)
+    done = q.claim()
+    assert done
+    q.finish(done, "done")
+    # A finished review of this head is reviewed again on the new base.
+    assert q.ingest("base-1", "pull_request", retarget(OLD), allow)
+    running = q.claim()
+    assert running and running.id == done.id and running.attempts == 2
+    # Retargeted again mid-review: the running review stops and only then
+    # queues again, so the head never has two reviews running at once.
+    assert q.ingest("base-2", "pull_request", retarget(OLD), allow)
+    assert q.ingest("base-3", "pull_request", retarget(OLD), allow)
+    assert q.cancelled(running) and q.claim() is None
+    q.finish(running, "cancelled")
+    again = q.claim()
+    assert again and again.id == done.id and again.attempts == 3
+    # A newer head still cancels a review waiting to restart.
+    assert q.ingest("base-4", "pull_request", retarget(OLD), allow)
+    assert q.ingest("sync", "pull_request", event(HEAD, "synchronize", before=OLD), allow)
+    q.finish(again, "cancelled")
+    newer = q.claim()
+    assert newer and newer.head == HEAD and q.claim() is None
+
+
+@pytest.mark.parametrize("webhook", [True, False])
+def test_retarget_during_review_posts_no_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, webhook: bool
+) -> None:
+    monkeypatch.setattr("bot.review.agent_command", lambda cfg, args: args)
+    base, head = local_fixture(tmp_path)
+    exe = tmp_path / "fake-omp"
+    exe.write_text("#!/usr/bin/env python3\nprint(" + repr(verdict(outside=True)) + ")\n")
+    exe.chmod(0o700)
+    cfg = replace(config(tmp_path), omp=str(exe))
+    item = raw(head, fork=True)
+    item["base"] = {"ref": "feat/0-parent", "sha": base}
+    gh = FakeGitHub(cfg, item)
+    queue = Queue(tmp_path / "queue")
+    queue.ingest("delivery", "pull_request", event(head), cfg.repositories)
+    job = queue.claim()
+    assert job
+    parse = review.parse_verdict
+
+    def retarget_while_reviewing(output: str) -> dict[str, Any]:
+        gh.pr = {**item, "base": {"ref": "main", "sha": base}}
+        if webhook:
+            queue.ingest("retarget", "pull_request", retarget(head), cfg.repositories)
+        return parse(output)
+
+    monkeypatch.setattr("bot.service.parse_verdict", retarget_while_reviewing)
+    Worker(cfg, queue, FakeClient(gh, cfg, head)).run_job(job)  # type: ignore[arg-type]
+    assert not gh.writes
+    # Without the webhook the stale verdict is still withheld; with it the
+    # head is reviewed again on the new base.
+    again = queue.claim()
+    assert (again is not None) == webhook
+    assert again is None or (again.id == job.id and again.head == head)
+
+
 def test_webhook_signature_dedupe_and_supersession(tmp_path: Path) -> None:
     payload = json.dumps(event(OLD)).encode()
     sig = "sha256=" + hmac.new(b"key", payload, hashlib.sha256).hexdigest()
@@ -127,6 +195,8 @@ def test_webhook_signature_dedupe_and_supersession(tmp_path: Path) -> None:
 def test_routes() -> None:
     assert route("pull_request", event(HEAD)) == [(1, HEAD, "review")]
     assert route("pull_request", event(HEAD, "edited")) == []
+    assert route("pull_request", event(HEAD, "edited", changes={"title": {"from": "x"}})) == []
+    assert route("pull_request", retarget(HEAD)) == [(1, HEAD, "review")]
     draft = raw()
     draft["draft"] = True
     assert route("pull_request", {"action": "opened", "pull_request": draft}) == []
@@ -821,13 +891,17 @@ def test_proxy_rejects_invalid_write_fields_and_closed_or_draft(tmp_path: Path) 
     assert not gh.writes
 
 
+@pytest.mark.parametrize("moved", [True, False], ids=["retarget", "synchronize"])
 @pytest.mark.parametrize("bound", [True, False])
-def test_synchronize_disables_before_review_can_be_claimed(tmp_path: Path, bound: bool) -> None:
+def test_synchronize_disables_before_review_can_be_claimed(
+    tmp_path: Path, bound: bool, moved: bool
+) -> None:
     cfg = replace(config(tmp_path), bound=frozenset({REPO}) if bound else frozenset())
     queue = Queue(tmp_path / "queue")
-    queue.ingest("old", "pull_request", event(OLD), cfg.repositories)
+    first = HEAD if moved else OLD
+    queue.ingest("old", "pull_request", event(first), cfg.repositories)
     old_job = queue.claim()
-    assert old_job and old_job.head == OLD
+    assert old_job and old_job.head == first
     gh = FakeGitHub(cfg, {**raw(), "auto_merge": {"enabled": True}})
 
     class ImmediateClient(FakeClient):
@@ -850,7 +924,9 @@ def test_synchronize_disables_before_review_can_be_claimed(tmp_path: Path, bound
     thread = threading.Thread(target=server.serve_forever)
     thread.start()
     try:
-        payload = json.dumps(event(HEAD, "synchronize", before=OLD)).encode()
+        payload = json.dumps(
+            retarget(HEAD) if moved else event(HEAD, "synchronize", before=OLD)
+        ).encode()
         sig = "sha256=" + hmac.new(b"key", payload, hashlib.sha256).hexdigest()
 
         def send() -> int:
@@ -880,6 +956,9 @@ def test_synchronize_disables_before_review_can_be_claimed(tmp_path: Path, bound
             assert send() == 202 and not gh.writes
         assert queue.cancelled(old_job)
         assert send() == 200 and len(gh.writes) == int(bound)
+        if moved:
+            assert queue.claim() is None
+            queue.finish(old_job, "cancelled")
         new = queue.claim()
         assert new and new.head == HEAD
     finally:
