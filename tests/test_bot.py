@@ -135,6 +135,50 @@ def test_retarget_reviews_the_head_again_without_overlap(tmp_path: Path) -> None
     assert newer and newer.head == HEAD and q.claim() is None
 
 
+def test_draft_retarget_reviews_again_when_ready(tmp_path: Path) -> None:
+    q = Queue(tmp_path / "q")
+    allow = frozenset({REPO})
+    q.ingest("open", "pull_request", event(HEAD), allow)
+    done = q.claim()
+    assert done
+    q.finish(done, "done")
+    draft = retarget(HEAD)
+    draft["pull_request"] = {**raw(HEAD), "draft": True}
+    assert q.ingest("base", "pull_request", draft, allow)
+    assert q.claim() is None
+    assert q.ingest("ready", "pull_request", event(HEAD, "ready_for_review"), allow)
+    again = q.claim()
+    assert again and again.id == done.id
+
+
+def test_policy_waits_for_a_pending_review_of_the_head(tmp_path: Path) -> None:
+    cfg = config(tmp_path)
+    gh = FakeGitHub(cfg, raw())
+    queue = Queue(tmp_path / "queue")
+    worker = Worker(cfg, queue, FakeClient(gh, cfg, HEAD))  # type: ignore[arg-type]
+    checks = Job(99, REPO, 1, HEAD, "policy", 1)
+
+    def enabled() -> bool:
+        return any("enablePullRequestAutoMerge" in str(data) for _, data in gh.writes)
+
+    queue.ingest("open", "pull_request", event(HEAD), cfg.repositories)
+    worker.policy(checks)
+    review_job = queue.claim()
+    assert review_job
+    worker.policy(checks)
+    # The head's status already passes, but a review of it is still coming.
+    assert not enabled()
+    worker.policy(review_job, request_owners=True)
+    assert enabled()
+    gh.writes.clear()
+    gh.pr = {**raw(), "auto_merge": {"enabled": True}}
+    queue.ingest("base", "pull_request", retarget(HEAD), cfg.repositories)
+    worker.policy(checks)
+    worker.policy(review_job, request_owners=True)
+    assert not enabled()
+    assert [str(data).count("disablePullRequestAutoMerge") for _, data in gh.writes] == [1, 1]
+
+
 @pytest.mark.parametrize("webhook", [True, False])
 def test_retarget_during_review_posts_no_verdict(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, webhook: bool

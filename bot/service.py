@@ -81,6 +81,13 @@ class Worker:
             if bound and current.auto_merge:
                 self.call(job, "disable")
             return
+        if self.queue.review_pending(job):
+            # The head's spot64/review status may come from a review on an
+            # earlier base; wait for the review that is coming.
+            self.queue.decision(job, ("review of this head pending",))
+            if bound and current.auto_merge:
+                self.call(job, "disable")
+            return
         obs = object_dict(self.call(job, "observations"))
         raw_owners = obs["owners"]
         if not isinstance(raw_owners, list):

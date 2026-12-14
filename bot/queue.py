@@ -162,6 +162,16 @@ class Queue:
                 ).rowcount
             ):
                 return False
+            if not replay and repo in allowed and base_changed(event, data):
+                pr = object_dict(data["pull_request"])
+                if pr.get("draft"):
+                    # A draft is not reviewed. Cancel this head's earlier review
+                    # so ready_for_review reviews it again on the new base.
+                    db.execute(
+                        "UPDATE jobs SET state='cancelled' WHERE repo=? AND number=? "
+                        "AND head=? AND kind='review'",
+                        (repo, int(str(pr["number"])), str(object_dict(pr["head"])["sha"])),
+                    )
             for number, head, kind in tasks:
                 if kind == "review" and not replay and data.get("action") == "synchronize":
                     # Use GitHub's causal previous head, not delivery ordering.
@@ -221,6 +231,18 @@ class Queue:
                 "UPDATE jobs SET state='cancelled' WHERE repo=? AND number=? AND head<>? "
                 "AND state IN ('queued','running','restart')",
                 (repo, number, current),
+            )
+
+    def review_pending(self, job: Job) -> bool:
+        """Another review of this head is queued, running or restarting."""
+        with self.connect() as db:
+            return (
+                db.execute(
+                    "SELECT 1 FROM jobs WHERE repo=? AND number=? AND head=? AND kind='review' "
+                    "AND (state IN ('queued','restart') OR (state='running' AND id<>?))",
+                    (job.repo, job.number, job.head, job.id),
+                ).fetchone()
+                is not None
             )
 
     def replay(self, delivery: str, allowed: frozenset[str]) -> bool:
