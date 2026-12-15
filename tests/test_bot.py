@@ -849,6 +849,24 @@ def test_enabled_fix_push_imports_only_signed_child_commit(tmp_path: Path) -> No
         proxy.execute({**rpc("push", commit=commit), "head": head})
 
 
+def test_mirror_keeps_base_history_between_reviews(tmp_path: Path) -> None:
+    # Fetch negotiation offers only refs as known history: a mirror without
+    # one downloads the whole repository for every review.
+    base, head = local_fixture(tmp_path)
+    cfg = config(tmp_path)
+    item = raw(head)
+    item["base"] = {"ref": "main", "sha": base}
+    with Worktrees(cfg).checkout(Pull.from_api(REPO, item)):
+        pass
+    mirror = cfg.work_root / "mirrors" / (REPO.split("/")[1] + ".git")
+
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(["git", "-C", str(mirror), *args], capture_output=True, text=True)
+
+    assert git("gc", "--prune=now", "--quiet").returncode == 0
+    assert git("cat-file", "-e", f"{base}^{{commit}}").returncode == 0
+
+
 def test_github_observations_bind_gate_review_and_codeowners_to_head(tmp_path: Path) -> None:
     class Observations(GitHub):
         def __init__(self) -> None:
