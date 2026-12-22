@@ -321,15 +321,21 @@ class SyntheticGitHub:
                 item_id,
                 "--field-id",
                 field_id,
-                "--single-select-option-id",
-                option,
+                *update,
             ):
                 board = project.removeprefix("P")
                 name = field_id.removeprefix(f"P{board}:")
-                value = option.removeprefix(f"P{board}:{name}:")
                 assert project == f"P{board}" and field_id == f"{project}:{name}"
-                assert option == f"{project}:{name}:{value}"
-                assert name in OPTIONS and value in OPTIONS[name]
+                assert name in OPTIONS
+                match update:
+                    case ["--clear"]:
+                        value = None
+                    case ["--single-select-option-id", option]:
+                        value = option.removeprefix(f"{project}:{name}:")
+                        assert option == f"{project}:{name}:{value}"
+                        assert value in OPTIONS[name]
+                    case _:
+                        raise AssertionError(f"Unsupported project field update: {update}")
                 item = next(
                     item
                     for key, item in self.items[board].items()
@@ -552,7 +558,7 @@ def test_give_back_then_reclaim_by_another_machine(
     assert command("mac", "claim", "website#3") == 0
     assert command("mac", "release", "website#3") == 0
     assert github.tickets[ISSUE].labels == set()
-    assert all(github.items[board][ISSUE].status == "Todo" for board in ("1", "2"))
+    assert all(github.items[board][ISSUE] == BoardItem("Todo") for board in ("1", "2"))
     assert command("linux-5090", "status") == 0
     available = capsys.readouterr().out.split("Unclaimed and unblocked: ", 1)[1]
     assert 'website#3 "Link preview"' in available
@@ -625,7 +631,7 @@ def test_review_and_done_lifecycle(workflow, capsys: pytest.CaptureFixture[str])
     github.tickets[PULL].state = github.tickets[ISSUE].state = "closed"
     assert command("mac", "release", "website#3", "--done") == 0
     assert github.tickets[ISSUE].labels == set()
-    assert all(github.items[board][ISSUE].status == "Done" for board in ("1", "2"))
+    assert all(github.items[board][ISSUE] == BoardItem("Done") for board in ("1", "2"))
     capsys.readouterr()
     assert command("mac", "status") == 0
     status = capsys.readouterr().out
@@ -658,6 +664,36 @@ def test_board_failure_leaves_claim_authoritative_and_retry_reconciles(
     assert all(
         github.items[board][ISSUE] == BoardItem("In progress", "mac") for board in ("1", "2")
     )
+    assert not capsys.readouterr().err
+
+
+def test_board_clear_failure_leaves_release_authoritative_and_retry_reconciles(
+    workflow, capsys: pytest.CaptureFixture[str]
+) -> None:
+    github, command = workflow
+    assert command("mac", "claim", "website#3") == 0
+    github.fail_once = (
+        "project",
+        "item-edit",
+        "--project-id",
+        "P1",
+        "--id",
+        github.item_id("1", ISSUE),
+        "--field-id",
+        "P1:Machine",
+        "--clear",
+    )
+    assert command("mac", "release", "website#3") == 0
+    warning = capsys.readouterr().err
+    assert "warning: board not updated:" in warning
+    assert "synthetic transient error" in warning
+    assert github.tickets[ISSUE].labels == set()
+    assert github.items["1"][ISSUE] == BoardItem("Todo", "mac")
+    assert github.items["2"][ISSUE] == BoardItem("Todo")
+
+    assert command("mac", "release", "website#3") == 0
+    assert github.tickets[ISSUE].labels == set()
+    assert all(github.items[board][ISSUE] == BoardItem("Todo") for board in ("1", "2"))
     assert not capsys.readouterr().err
 
 
