@@ -32,7 +32,7 @@ Either maintainer may act alone to stop a security incident, for example by revo
 
 ## Project assets
 
-The Spot64 name, the `spot64-chess` organisation and its repositories, the project's domains, the update-signing key and the published releases belong to the project. No maintainer renames, transfers, deletes or replaces any of them alone. [Using the Spot64 name and logo](TRADEMARKS.md) says how others may use the name and logo; it changes in the same way as this document.
+The Spot64 name and logo, the `spot64-chess` organisation and its repositories, the project's domains, the update-signing key and the published releases belong to the project. No maintainer renames, transfers, deletes or replaces any of them alone. [Using the Spot64 name and logo](TRADEMARKS.md) says how others may use the name and logo; it changes in the same way as this document.
 
 ## Copyright and licence
 
