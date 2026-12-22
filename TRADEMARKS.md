@@ -36,4 +36,4 @@ You may use the name, and show the logo or screenshots, to write, teach or make 
 
 ## Questions
 
-If you are not sure, or want to use the name or logo in another way, [open an issue](https://github.com/spot64-chess/.github/issues/new). Both maintainers decide, by agreement.
+If you are not sure, or want to use the name or logo in another way, [open an issue](https://github.com/spot64-chess/.github/issues/new). The maintainers decide by agreement.
