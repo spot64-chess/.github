@@ -32,7 +32,7 @@ Either maintainer may act alone to stop a security incident, for example by revo
 
 ## Project assets
 
-The Spot64 name, the `spot64-chess` organisation and its repositories, the project's domains, the update-signing key and the published releases belong to the project. No maintainer renames, transfers, deletes or replaces any of them alone.
+The Spot64 name and logo, the `spot64-chess` organisation and its repositories, the project's domains, the update-signing key and the published releases belong to the project. No maintainer renames, transfers, deletes or replaces any of them alone. [Using the Spot64 name and logo](TRADEMARKS.md) says how others may use the name and logo; it changes in the same way as this document.
 
 ## Copyright and licence
 
@@ -46,7 +46,7 @@ Tom Mathews started Spot64 in July 2026, and Sydney Lewis joined as a maintainer
 
 ## Parting ways
 
-Anyone may fork Spot64 under the GPL. A fork uses a different name. The Spot64 name, organisation and domains stay where they are unless every maintainer agrees otherwise.
+Anyone may fork Spot64 under the GPL. A fork uses a different name ([Using the Spot64 name and logo](TRADEMARKS.md#modified-builds-and-forks)). The Spot64 name, organisation and domains stay where they are unless every maintainer agrees otherwise.
 
 ## Changing this document
 
