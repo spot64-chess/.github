@@ -13,7 +13,8 @@ checkout's organisation repository, or spot64. Every machine runs the same comma
   spot64-coord split N TITLE       new sub-issue for this machine's share of N, claimed here
   spot64-coord release N [--review|--done]
                                    --review keeps the claim and labels the ticket's open PRs;
-                                   --done marks it merged; no flag gives the ticket back
+                                   --done marks it merged; no flag gives the ticket back.
+                                   Both clear the claim and the board's Machine field.
   spot64-coord ask N MACHINE TEXT  ask MACHINE to act on issue/PR N: comment + needs:MACHINE
   spot64-coord answer N TEXT       reply on N and clear needs:<this machine>
   spot64-coord check [BRANCH]      pre-publication check: 1 on conflict, 2 if unavailable
@@ -410,9 +411,14 @@ def board_items(board: Board) -> list[dict[str, Any]]:
 
 
 def board_set(
-    ref: Ticket, status: str | None, machine_name: str | None, kind: str = "issue"
+    ref: Ticket,
+    status: str | None,
+    machine_name: str | None,
+    kind: str = "issue",
+    *,
+    clear_machine: bool = False,
 ) -> None:
-    """Mirror a claim on every linked board; add the item if missing. Board errors never block."""
+    """Mirror status and claim changes on linked boards. Board errors never block."""
     try:
         linked = [board for board in boards() if ref.repo in board.repos]
     except SystemExit as error:
@@ -441,9 +447,13 @@ def board_set(
                     )
                 )
             for field, value in (("Status", status), ("Machine", machine_name)):
-                if value is None:
+                if value is not None:
+                    option = next(o["id"] for o in by_name[field]["options"] if o["name"] == value)
+                    update = ("--single-select-option-id", option)
+                elif field == "Machine" and clear_machine:
+                    update = ("--clear",)
+                else:
                     continue
-                option = next(o["id"] for o in by_name[field]["options"] if o["name"] == value)
                 gh(
                     "project",
                     "item-edit",
@@ -453,8 +463,7 @@ def board_set(
                     item["id"],
                     "--field-id",
                     by_name[field]["id"],
-                    "--single-select-option-id",
-                    option,
+                    *update,
                 )
         except (SystemExit, StopIteration, KeyError) as error:
             print(f"warning: board not updated: {error}", file=sys.stderr)
@@ -544,7 +553,8 @@ def cmd_release(value: str, status: str) -> int:
     ref = parse_ticket(value)
     me = machine()
     kind = ticket_kind(ticket(ref))
-    if status != "In review":  # a PR in review stays owned by its machine
+    in_review = status == "In review"
+    if not in_review:  # a PR in review stays owned by its machine
         gh(kind, "edit", ref.number, "-R", ref.repo, "--remove-label", f"machine:{me}")
     gh(
         kind,
@@ -555,8 +565,8 @@ def cmd_release(value: str, status: str) -> int:
         "--body",
         f"Status set by **{me}** via spot64-coord: {status}.",
     )
-    board_set(ref, status, None, kind)
-    if status == "In review":
+    board_set(ref, status, None, kind, clear_machine=not in_review)
+    if in_review:
         # Label the open PRs whose branch names this ticket, so each PR shows its
         # owning machine and is protected like the issue.
         prs = json.loads(
