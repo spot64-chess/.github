@@ -181,6 +181,7 @@ def test_findings_are_followed_from_review_to_merge(fixture: Fixture) -> None:
     (finding,) = last["findings"]
     assert finding["open_at_merge"] is True and finding["dispute"] == dispute
     assert finding["changed"] is None and last["merged"] is True
+    assert last["policy"] == fixture.worker.review_policy.label
     assert last["procedure"] == BASE and last["base"] == fixture.base
     assert not fixture.queue.status()["failures"][1:]
 
@@ -289,6 +290,7 @@ def test_disputes_count_only_from_author_or_writers_for_the_latest_review(tmp_pa
             (),
             base=BASE,
             procedure=BASE,
+            policy="1",
             model="m",
             author_model="a",
             url=url,

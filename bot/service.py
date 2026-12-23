@@ -38,6 +38,7 @@ from .review import (
     review_budget,
     review_prompt,
 )
+from .review_policy import active
 
 
 def webhook_valid(key: str, body: bytes, supplied: str) -> bool:
@@ -63,6 +64,7 @@ class Worker:
         self.config, self.queue, self.client = config, queue, client
         self.worktrees = Worktrees(config)
         self.outcomes = Outcomes(queue)
+        self.review_policy = active(config)
         self.stop = threading.Event()
 
     def cancelled(self, job: Job) -> bool:
@@ -211,6 +213,7 @@ class Worker:
         return pr
 
     def review(self, job: Job) -> None:
+        policy = self.review_policy
         pr = self.require_current(job)
         self.queue.supersede(job.repo, job.number, job.head)
         if pr.auto_merge and job.repo in self.config.bound:
@@ -246,8 +249,8 @@ class Worker:
                 job,
                 lambda: self.outcomes.pushed(job, lambda *args: self.worktrees.output(work, *args)),
             )
-            diff = self.worktrees.diff(pr, work)
-            budget = review_budget(self.config, diff.changed_lines)
+            diff = self.worktrees.diff(pr, work, policy)
+            budget = review_budget(self.config, policy, diff.changed_lines)
             context: dict[str, object] = {
                 "pr": raw,
                 "commits": commits,
@@ -255,7 +258,7 @@ class Worker:
                 "receipt_issue_urls": sorted(linked),
                 "observations": obs,
             }
-            prompt = review_prompt(pr, procedure, diff.prompt, context)
+            prompt = review_prompt(pr, procedure, policy, diff.prompt, context)
             for model in models:
                 try:
                     output = invoke(
@@ -300,6 +303,7 @@ class Worker:
                 receipt,
                 pr.outside,
                 owned=obs["owned"] is True,
+                policy=policy,
             )
             url = str(self.call(job, "comment", body=body))
             # Before the status: if that fails, the findings are public all the same.
@@ -312,6 +316,7 @@ class Worker:
                     self.worktrees.files(work, job.head, pr.base_sha),
                     base=pr.base_sha,
                     procedure=str(procedure["commit"]),
+                    policy=policy.label,
                     model=model,
                     author_model=author_model,
                     url=url,
@@ -539,6 +544,10 @@ def serve(config: Config, webhook_secret: str, proxy_secret: str) -> None:
     review_identity(config)
     queue.recover()
     worker = Worker(config, queue, Client(config.proxy_port, proxy_secret))
+    log("review_policy", policy=worker.review_policy.label)
+    if config.retired:
+        # The review policy sets these now; the values in bot.toml do nothing.
+        log("config_ignored", keys=config.retired)
     stop = worker.stop
     threads = [
         threading.Thread(target=worker.loop, args=(stop,), daemon=True)
