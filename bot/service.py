@@ -302,6 +302,21 @@ class Worker:
                 owned=obs["owned"] is True,
             )
             url = str(self.call(job, "comment", body=body))
+            # Before the status: if that fails, the findings are public all the same.
+            self.observe(
+                job,
+                lambda: self.outcomes.published(
+                    job,
+                    result,
+                    # A finding can name a file that the pull request deletes.
+                    self.worktrees.files(work, job.head, pr.base_sha),
+                    base=pr.base_sha,
+                    procedure=str(procedure["commit"]),
+                    model=model,
+                    author_model=author_model,
+                    url=url,
+                ),
+            )
             state = "success" if result["verdict"] == "pass" else "failure"
             description = (
                 f"{result['verdict']} (procedure {str(procedure['commit'])[:7]}); "
@@ -315,21 +330,6 @@ class Worker:
                 url=url,
                 review_base=pr.base_sha,
                 procedure=procedure["commit"],
-            )
-            self.observe(
-                job,
-                lambda: self.outcomes.published(
-                    job,
-                    result,
-                    self.worktrees.output(work, "ls-tree", "-r", "-z", "--name-only", job.head)
-                    .decode(errors="replace")
-                    .split("\0"),
-                    base=pr.base_sha,
-                    procedure=str(procedure["commit"]),
-                    model=model,
-                    author_model=author_model,
-                    url=url,
-                ),
             )
             try:
                 self.policy(job, request_owners=True)

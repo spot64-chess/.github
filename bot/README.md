@@ -55,9 +55,9 @@ The rule text takes effect when it reaches `main`, but the bot only starts these
 
 ## Review outcomes
 
-Serve records what happens to its reviews, to improve the reviewer later. This never decides a review or a merge; if recording fails, the service only logs `outcome_unavailable`. For each published review it stores the head, base, procedure commit, models, verdict and every finding. A review that ends in an error is stored with its reason. For each finding:
+Serve records what happens to its reviews, to improve the reviewer later. This never decides a review or a merge; if recording fails, the service only logs `outcome_unavailable`. For each published review it stores the head, base, procedure commit, models, verdict and every finding. A review that ends in an error is stored with its reason. If setting the status fails after the comment was posted, both are stored. For each finding:
 
-- `changed`: what the next push that changed any file did, checked when that push is reviewed. `lines` means the named lines changed, `file` only other lines of that file, `none` that the file is untouched. `unlocated` means that the finding names no file, `unavailable` that the reviewed commit is gone. Changes that came from `main` count too.
+- `changed`: what the next push that changed any file did, checked when that push is reviewed. `lines` means the named lines changed, `file` only other lines of that file, `none` that the file is untouched. `unlocated` means that the finding names no file of the reviewed head or its base, `unavailable` that the reviewed commit is gone. Changes that came from `main` count too.
 - `dispute`: the link to a comment with a line such as `Dispute Major 1: reason`, naming the finding's severity and its place in that list. Only the pull request's author, organisation members and collaborators count, and the comment refers to the bot's latest review before it. Comments are read once, when the pull request closes.
 - `open_at_merge`: the pull request merged on the reviewed head, or on the bot's change log rebase of it, so no push answered this finding.
 

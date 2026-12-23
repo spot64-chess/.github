@@ -724,6 +724,11 @@ class Worktrees:
         )
         return ReviewDiff(shortened, len(full), lines)
 
+    def files(self, work: Path, *commits: str) -> set[str]:
+        """The names of all files in these commits."""
+        names = (self.output(work, "ls-tree", "-r", "-z", "--name-only", sha) for sha in commits)
+        return {name for output in names for name in output.decode(errors="replace").split("\0")}
+
     def fix_commit(self, work: Path, pr: Pull) -> str | None:
         if self.git(work, "rev-parse", "HEAD").strip() != pr.head:
             raise ReviewError("fix agent committed unexpectedly")
