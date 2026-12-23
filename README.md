@@ -7,8 +7,8 @@ New contributors: start with the [first contribution guide](contributor-guide.md
 ## Spot64Bot (maintainer-operated)
 
 The webhook-driven review service runs fresh-session reviews, records the verdict on the
-reviewed head and applies the organisation's auto-merge policy. See [bot operator setup](bot/README.md)
-for configuration, permissions, audit records, manual installation and recovery.
+reviewed head and applies the organisation's auto-merge policy. Its code, review
+policies and operator setup live in [spot64bot](https://github.com/spot64-chess/spot64bot).
 
 ## Contributor triage (maintainers, local and read-only)
 

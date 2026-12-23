@@ -23,7 +23,12 @@ CONTRIBUTION_FILE_GUIDANCE = (
     "setting-guidelines-for-repository-contributors#adding-a-contributingmd-file"
 )
 # Organisation CONTRIBUTING.md: Working across machines, Rules 7 and 10.
-REPOS = {".github": ("Gate", 3), "spot64": ("Gate", 1), "website": ("Validate site", 2)}
+REPOS = {
+    ".github": ("Gate", 3),
+    "spot64": ("Gate", 1),
+    "spot64bot": ("Gate", 3),
+    "website": ("Validate site", 2),
+}
 MACHINES = {"linux-5090", "windows-4080", "mac", "mac-old"}
 # Organisation CONTRIBUTING.md requires identical board options; coordinator
 # board_set callers and release_status define the actual Status vocabulary.
@@ -33,12 +38,11 @@ RULE_PATHS = {
         "/CONTRIBUTING.md",
         "/review-procedure.md",
         "/scripts/",
-        "/bot/",
-        "/policy/",
         "/tests/",
         "/.github/",
     },
     "spot64": {"/CONTRIBUTING.md", "/.github/", "/scripts/check.sh", "/scripts/ci_areas.py"},
+    "spot64bot": {"*"},
     "website": {"/.github/"},
 }
 STATUSES = {"Todo", "In progress", "In review", "Done"}

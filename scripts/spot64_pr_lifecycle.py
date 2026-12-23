@@ -23,7 +23,12 @@ from typing import Any, NamedTuple
 from urllib.parse import urlencode
 
 ORG = "spot64-chess"
-REQUIRED_CHECKS = {"spot64": "Gate", ".github": "Gate", "website": "Validate site"}
+REQUIRED_CHECKS = {
+    "spot64": "Gate",
+    "spot64bot": "Gate",
+    ".github": "Gate",
+    "website": "Validate site",
+}
 REVIEW_CONTEXT = "spot64/review"
 RUN_URL = re.compile(r"/actions/runs/(\d+)(?:/|$)")
 CHECK_RUN_URL = re.compile(r"/check-runs/(\d+)$")
