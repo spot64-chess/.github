@@ -195,6 +195,13 @@ def test_rule_owner_declarations() -> None:
     assert drift.owner_declarations(".github", None) is None
 
 
+def test_the_bot_repository_belongs_to_tom_as_a_whole() -> None:
+    assert drift.REPOS["spot64bot"][0] == "Gate"
+    assert drift.owner_declarations("spot64bot", "* @Mathews-Tom\n") is True
+    # A path rule alone leaves the rest of the bot, or its policies, without an owner.
+    assert drift.owner_declarations("spot64bot", "/bot/ @Mathews-Tom\n") is False
+
+
 def test_collection_does_not_read_private_repository_contents(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

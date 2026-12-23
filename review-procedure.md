@@ -108,7 +108,7 @@ To dispute a finding, comment `Dispute <severity> <n>: your reason`.   (Spot64Bo
 
 ```text
 Spot64-Review: <commit of review-procedure.md in spot64-chess/.github used>
-Review-policy: <version> (<digest>)   Spot64Bot only
+Review-policy: <version> (<first 12 characters of its digest>)   Spot64Bot only
 Reviewed-head: <head sha>
 Verdict: <pass | changes_required>
 Reviewer: <machine>, <reviewing model>; author model: <model>; fresh session: yes
