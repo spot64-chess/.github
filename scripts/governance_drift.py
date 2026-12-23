@@ -29,7 +29,15 @@ MACHINES = {"linux-5090", "windows-4080", "mac", "mac-old"}
 # board_set callers and release_status define the actual Status vocabulary.
 # Declared rule-file ownership, not a general CODEOWNERS glob interpreter.
 RULE_PATHS = {
-    ".github": {"/CONTRIBUTING.md", "/review-procedure.md", "/scripts/", "/tests/", "/.github/"},
+    ".github": {
+        "/CONTRIBUTING.md",
+        "/review-procedure.md",
+        "/scripts/",
+        "/bot/",
+        "/policy/",
+        "/tests/",
+        "/.github/",
+    },
     "spot64": {"/CONTRIBUTING.md", "/.github/", "/scripts/check.sh", "/scripts/ci_areas.py"},
     "website": {"/.github/"},
 }

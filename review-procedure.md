@@ -93,6 +93,8 @@ Reviewed `<short head sha>` under the organisation review procedure (`<short pro
 
 ### Major
 
+To dispute a finding, comment `Dispute <severity> <n>: your reason`.   (Spot64Bot only, after its Blocker, Critical and Major findings)
+
 <details><summary>Minor (<n>)</summary>
 
 - <minor finding>
@@ -106,6 +108,7 @@ Reviewed `<short head sha>` under the organisation review procedure (`<short pro
 
 ```text
 Spot64-Review: <commit of review-procedure.md in spot64-chess/.github used>
+Review-policy: <version> (<digest>)   Spot64Bot only
 Reviewed-head: <head sha>
 Verdict: <pass | changes_required>
 Reviewer: <machine>, <reviewing model>; author model: <model>; fresh session: yes

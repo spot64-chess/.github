@@ -11,6 +11,7 @@
 /review-procedure.md                @Mathews-Tom
 /scripts/                           @Mathews-Tom
 /bot/                               @Mathews-Tom
+/policy/                            @Mathews-Tom
 /tests/                             @Mathews-Tom
 /pyproject.toml                     @Mathews-Tom
 /uv.lock                            @Mathews-Tom

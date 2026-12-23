@@ -118,12 +118,13 @@ Tom (`Mathews-Tom`) looks after the organisation's rules ([Governance](GOVERNANC
 - the [review procedure](review-procedure.md)
 - `scripts/spot64_coord.py` and its tests
 - `bot/`, the Spot64Bot review and merge policy service
+- `policy/`, the versions of its review policy: how it looks for, grades and words findings, and its budgets
 - everything under `.github/`: the workflow and `CODEOWNERS`
 - each repository's rulesets and settings
 
 `CODEOWNERS` makes every change to these files need Tom's approval. To propose a change, open an issue in this repository titled `Rule change: …` that gives the failure it comes from, the exact change, what it prevents and what it costs. Tom decides on the issue and makes the change.
 
-A change only to `bot/` (the service's code, tests and setup scripts) needs no `Rule change:` issue; Tom's request on an issue or on the pull request is enough. This does not cover the review procedure, the prompts in `bot/prompts/`, this file, `scripts/` or `.github/`, which keep the issue. Spot64Bot still reviews the pull request. If that review ends in `error` (for example a session output limit or a timeout) after one retry, a review of the same head in a fresh session under the [review procedure](review-procedure.md), posted on the pull request with its probes, counts as the independent review, and Tom merges with admin rights with a note on the pull request.
+A change only to `bot/` (the service's code, tests and setup scripts) needs no `Rule change:` issue; Tom's request on an issue or on the pull request is enough. This does not cover the review procedure, the prompts in `bot/prompts/`, this file, `scripts/` or `.github/`, which keep the issue. A new version under `policy/` needs no issue either once a replay on past pull requests and one review have passed. Until the replay command exists, it needs the issue. Never edit an existing version: add the next one. Spot64Bot still reviews the pull request. If that review ends in `error` (for example a session output limit or a timeout) after one retry, a review of the same head in a fresh session under the [review procedure](review-procedure.md), posted on the pull request with its probes, counts as the independent review, and Tom merges with admin rights with a note on the pull request.
 
 ## Checks in this repository
 
